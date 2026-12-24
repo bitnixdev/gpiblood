@@ -1,0 +1,168 @@
+namespace gpiblood
+
+priv fn json(status: u16, move value: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "Cache-Control: no-store\r\n", body: .Text(move value) }
+}
+
+priv fn problem(status: u16, msg: str) -> http.Response {
+    json(status, "{\"error\":${std.json.encode(msg)},\"documentation\":\"/openapi.json\"}")
+}
+
+priv struct Bus {
+    handle: GpibHandle
+    identities: Vec<str>
+}
+
+priv fn bus(handle: GpibHandle) -> Bus {
+    let ids: Vec<str> = []
+    for _ in 0..31 { ids.push("") }
+    Bus { handle, identities: ids }
+}
+
+priv fn address(value: str) -> u8 fails { Fault } {
+    let pad = std.num.parse_u8(value) ?? 0u8
+    if pad < 1u8 || pad > 30u8 || value != "$pad" { fail Fault { msg: "expected GPIB address 1-30" } }
+    pad
+}
+
+priv fn uploads(identity: str) -> bool {
+    let parts = std.text.split(identity, ",")
+    parts.len() >= 2 && parts[1].trim() == "E4433B"
+}
+
+priv fn device(state: Bus, pad: u8) -> str {
+    let id = state.identities[pad.to_u64()]
+    let base = "/devices/$pad"
+    let links: Vec<str> = []
+    for name in ["write", "read", "query", "batch", "waveforms", "bitstreams"] {
+        if name == "waveforms" || name == "bitstreams" {
+            if uploads(id) { links.push("\"$name\":\"$base/$name/{name}\"") }
+        } else {
+            links.push("\"$name\":\"$base/$name\"")
+        }
+    }
+    let identity = if id.is_empty() { "null" } else { std.json.encode(id) }
+    "{\"address\":$pad,\"identity\":$identity,\"url\":\"$base\",\"operations\":{${std.text.join(links, ",")}}}"
+}
+
+priv fn devices(state: Bus) -> http.Response {
+    let found: Vec<str> = []
+    for i in 1..31 {
+        if !state.identities[i].is_empty() { found.push(device(state, i.to_u8())) }
+    }
+    json(200, "{\"devices\":[${std.text.join(found, ",")}]}")
+}
+
+priv fn upload(req: http.Request, state: Bus, pad: u8, action: str) -> http.Response needs { Usb } fails { GpibError, Fault } {
+    if !uploads(state.identities[pad.to_u64()]) { fail Fault { status: 404, msg: "upload not advertised" } }
+    let name = req.param(1) ?? ""
+    if (req.header("content-type") ?? "") != "application/octet-stream" {
+        fail Fault { status: 415, msg: "expected application/octet-stream" }
+    }
+    let data = req.body_bytes()
+    if name.is_empty() || name.len() > 32 || data.len() == 0 { fail Fault { msg: "invalid upload name or empty data" } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 95u8 || b == 45u8) {
+            fail Fault { msg: "invalid upload name" }
+        }
+    }
+    let n = if action == "waveforms" {
+        gpib_upload_arb(state.handle, pad, name, data, TIMEOUT)?
+    } else {
+        gpib_upload_bit(state.handle, pad, name, data, TIMEOUT)?
+    }
+    json(200, "{\"written\":$n}")
+}
+
+priv fn dispatch(req: http.Request, mut state: Bus, action: str) -> http.Response needs { Usb } fails { GpibError, Fault, std.json.Bad } {
+    if action == "index" {
+        let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(schema()).view_of()))
+        let links = r#"{"schema":"/openapi.json","bus":"/bus","devices":"/devices","scan":"/devices/scan","device":"/devices/{address}"}"#
+        return json(200, "{\"name\":\"gpiblood\",\"schema_hash\":\"b3:$hash\",\"links\":$links}")
+    }
+    if action == "schema" { return json(200, schema()) }
+    if action == "bus" {
+        return json(200, "{\"controller\":0,\"usb_pid\":${state.handle.pid},\"address_min\":1,\"address_max\":30}")
+    }
+    if action == "scan" {
+        for i in 1..31 {
+            state.identities[i] = gpib_query_pad(state.handle, i.to_u8(), "*IDN?", 200u32) ?? ""
+        }
+        return devices(state)
+    }
+    if action == "devices" { return devices(state) }
+    let pad = address(req.param(0) ?? "")?
+    if action == "device" { return json(200, device(state, pad)) }
+    if action == "waveforms" || action == "bitstreams" { return upload(req, state, pad, action)? }
+    transactions(req, state.handle, pad, action)?
+}
+
+priv layer Server(state: view std.sync.Mutex<Bus>): http.App needs { Usb } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let list = endpoints()
+        for i in 0..list.len() {
+            let e = list[i]
+            b.add(e.method, e.path, i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 { return problem(req.match_status, "unknown route or method") }
+        let host = req.header("host") ?? ""
+        if (host != "127.0.0.1:4880" && host != "localhost:4880") || req.header("origin").is_some() {
+            return problem(403, "local non-browser clients only")
+        }
+        let list = endpoints()
+        let action = list[req.route_id.to_u64()].action
+        state.with { s =>
+            try {
+                dispatch(req, mut s, action)?
+            } catch {
+                GpibError { msg } => problem(502, msg),
+                Fault { status, msg } => problem(status, msg),
+                std.json.Bad { .. } => problem(400, "invalid JSON request"),
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, UsbRaw, Usb.Live } {
+        let args = std.os.args()
+        let usage = "usage: gpiblood [--fw adapter.hex | --schema | --help]"
+        if args.len() == 1 && args[0] == "--help" {
+            std.sys.Stdio.eprintln(usage)
+            return 0u8
+        }
+        if args.len() == 1 && args[0] == "--schema" {
+            std.sys.Stdio.write_out(std.bytes.of_str(schema()).view_of())?
+            return 0u8
+        }
+        let fw: Option<str> = .None
+        if args.len() == 2 && args[0] == "--fw" {
+            fw = .Some(args[1].clone())
+        } else if args.len() != 0 {
+            std.sys.Stdio.eprintln(usage)
+            return 2u8
+        }
+        let listener = http.listen(4880)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let gh = gpib_open(fw) catch {
+            GpibError { msg } => {
+                std.sys.Stdio.eprintln("gpiblood: $msg")
+                return 1u8
+            }
+        }
+        defer gpib_close(gh)
+        let state = std.sync.Mutex.new(bus(gh))
+        defer { let _ = state.into_inner() }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        provide { Server(state) } {
+            std.sys.Stdio.eprintln("gpiblood listening on http://127.0.0.1:4880/")
+            http.serve_on_signals(listener, signals, http.ServeOptions { max_conns: 16 }, { _ => .Continue })?
+        }
+        0u8
+    }
+}

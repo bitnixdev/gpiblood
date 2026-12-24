@@ -1,0 +1,50 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "html"
+      url: "https://github.com/jasonrm/blood.git"
+      version: "0.1.0"
+      commit: "3bef09c5c62712e6a7556b3717259822a5e32854"
+      hash: "blake3:a7ef08aa60a0a3186b33c3525a7aed5e9e29e7b9f97e47417202441f0a9e4b7b"
+      path: "pkg/html"
+    }
+    LockedDep {
+      name: "http"
+      url: "https://github.com/jasonrm/blood.git"
+      version: "0.1.0"
+      commit: "3bef09c5c62712e6a7556b3717259822a5e32854"
+      hash: "blake3:573bc25682358e65a0c98bcb64f2178ddcfeb80f7418d40023a018332a4f2143"
+      path: "pkg/http"
+      deps: ["html", "schedule", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "schedule"
+      url: "https://github.com/jasonrm/blood.git"
+      version: "0.1.0"
+      commit: "3bef09c5c62712e6a7556b3717259822a5e32854"
+      hash: "blake3:dd0caad8355ed11d3cdb86be6065ed54c37fc6cf32fb32f5e889903e66f79ff3"
+      path: "pkg/schedule"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/jasonrm/blood.git"
+      version: "0.1.0"
+      commit: "3bef09c5c62712e6a7556b3717259822a5e32854"
+      hash: "blake3:c3b0a05de74983d75bd41583e298f4fe85f50ccef11075b332b7ee10aaac284a"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/jasonrm/blood.git"
+      version: "0.1.0"
+      commit: "3bef09c5c62712e6a7556b3717259822a5e32854"
+      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
+    }
+  ]
+}

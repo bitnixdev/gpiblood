@@ -1,0 +1,55 @@
+namespace gpiblood
+
+pub struct GpibError {
+    pub msg: str
+}
+
+pub extern service UsbRaw {
+    fn usb_open_vid_pid(vid: u16, pid: u16) -> i32 = "usb_open_vid_pid"
+    fn usb_close(handle: i32) = "usb_close"
+    fn usb_bulk_write(handle: i32, data: [u8], timeout_ms: u32) -> i32 = "usb_bulk_write"
+    fn usb_bulk_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 = "usb_bulk_read"
+    fn usb_int_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 = "usb_int_read"
+    fn usb_ctrl_out(handle: i32, req_type: u8, req: u8, value: u16, index: u16, data: [u8], timeout_ms: u32) -> i32 = "usb_ctrl_out"
+    fn usb_ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32 = "usb_ctrl_in"
+}
+
+pub service Usb {
+    fn open_vid_pid(vid: u16, pid: u16) -> i32
+    fn close(handle: i32)
+    fn bulk_write(handle: i32, data: [u8], timeout_ms: u32) -> i32
+    fn bulk_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32
+    fn int_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32
+    fn ctrl_out(handle: i32, req_type: u8, req: u8, value: u16, index: u16, data: [u8], timeout_ms: u32) -> i32
+    fn ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32
+}
+
+pub layer Usb.Live: Usb needs { UsbRaw } {
+    fn open_vid_pid(vid: u16, pid: u16) -> i32 {
+        UsbRaw.usb_open_vid_pid(vid, pid)
+    }
+
+    fn close(handle: i32) {
+        UsbRaw.usb_close(handle)
+    }
+
+    fn bulk_write(handle: i32, data: [u8], timeout_ms: u32) -> i32 {
+        UsbRaw.usb_bulk_write(handle, data, timeout_ms)
+    }
+
+    fn bulk_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        UsbRaw.usb_bulk_read(handle, mut out, timeout_ms)
+    }
+
+    fn int_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        UsbRaw.usb_int_read(handle, mut out, timeout_ms)
+    }
+
+    fn ctrl_out(handle: i32, req_type: u8, req: u8, value: u16, index: u16, data: [u8], timeout_ms: u32) -> i32 {
+        UsbRaw.usb_ctrl_out(handle, req_type, req, value, index, data, timeout_ms)
+    }
+
+    fn ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32 {
+        UsbRaw.usb_ctrl_in(handle, req_type, req, value, index, mut out, timeout_ms)
+    }
+}

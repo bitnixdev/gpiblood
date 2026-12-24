@@ -1,0 +1,139 @@
+namespace gpiblood
+
+priv struct Fault {
+    status: u16 = 400
+    msg: str
+}
+
+priv struct Decode {
+    format: str
+    kind: str
+    delimiter: str
+    little: bool
+    width: u64
+    scale: f64
+    offset: f64
+}
+
+priv fn fields(c: std.json.Cursor, allowed: Vec<str>) fails { Fault, std.json.Bad } {
+    let it = c
+    let seen: Vec<str> = []
+    while it.next_field()? is .Some(field) {
+        let name = allowed.find({ k => field.key_eq(k) }) ?? fail Fault { msg: "unexpected field; expected one of ${std.text.join(allowed, ", ")}" }
+        if seen.contains(name) { fail Fault { msg: "duplicate field: $name" } }
+        seen.push(name)
+    }
+}
+
+priv fn decoder(c: std.json.Cursor) -> Decode fails { Fault, std.json.Bad } {
+    fields(c, ["format", "type", "delimiter", "endian", "scale", "offset"])?
+    let format = c.str_or("format", "ascii")?
+    let kind = c.str_or("type", "f64")?
+    let order = c.str_or("endian", "big")?
+    let delimiter = c.str_or("delimiter", ",")?
+    let scale = c.f64_or("scale", 1.0)?
+    let offset = c.f64_or("offset", 0.0)?
+    let width: u64 = match kind {
+        "i8" | "u8" | "boolean" => 1,
+        "i16" | "u16" => 2,
+        "i32" | "u32" | "f32" => 4,
+        "f64" => 8,
+        "string" => 0,
+        _ => fail Fault { msg: "unknown decode type" },
+    }
+    if format != "ascii" && format != "raw" && format != "ieee488.2" {
+        fail Fault { msg: "unknown framing" }
+    }
+    if (order != "big" && order != "little") || delimiter.is_empty() ||
+        (width == 0 && format != "ascii") ||
+        ((kind == "boolean" || kind == "string") && (scale != 1.0 || offset != 0.0)) {
+        fail Fault { msg: "invalid decoder options" }
+    }
+    Decode { format, kind, delimiter, little: order == "little", width, scale, offset }
+}
+
+priv fn invalid(move msg: str) -> Fault {
+    Fault { status: 422, msg }
+}
+
+priv fn block(data: [u8]) -> [u8] from { data } fails { Fault } {
+    if data.len() < 2 || data[0] != 35u8 || data[1] < 49u8 || data[1] > 57u8 {
+        fail invalid("expected IEEE 488.2 definite length block")
+    }
+    let start = 2 + data[1].to_u64() - 48
+    if start > data.len() { fail invalid("short block header") }
+    let size: u64 = 0
+    for i in 2..start {
+        if data[i] < 48u8 || data[i] > 57u8 { fail invalid("invalid block length") }
+        size = size * 10 + data[i].to_u64() - 48
+    }
+    let end = start + size
+    let n = data.len()
+    if end != n && !(end + 1 == n && data[end] == 10u8) &&
+        !(end + 2 == n && data[end] == 13u8 && data[end + 1] == 10u8) {
+        fail invalid("block length mismatch")
+    }
+    data[start..end]
+}
+
+priv fn binary(data: [u8], d: Decode) -> f64 {
+    let bits: u64 = 0
+    for j in 0..d.width {
+        let index = if d.little { d.width - j - 1 } else { j }
+        bits = (bits << 8) | data[index].to_u64()
+    }
+    if d.kind == "f32" { return std.f32.from_bits(bits.to_u32()).to_f64() }
+    if d.kind == "f64" { return std.f64.from_bits(bits) }
+    let modulus = 1u64 << (8 * d.width)
+    if d.kind.starts_with("i") && bits >= modulus / 2 {
+        return bits.to_f64() - modulus.to_f64()
+    }
+    bits.to_f64()
+}
+
+priv fn number(token: str, d: Decode) -> f64 fails { Fault } {
+    if d.kind == "boolean" {
+        if token == "true" || token == "ON" { return 1.0 }
+        if token == "false" || token == "OFF" { return 0.0 }
+    }
+    let x = std.num.parse_f64(token) ?? fail invalid("invalid ASCII number")
+    if d.kind == "f64" { return x }
+    if d.kind == "f32" { return x.to_f32().to_f64() }
+    let modulus = (1u64 << (8 * d.width)).to_f64()
+    let min = if d.kind.starts_with("i") { -modulus / 2.0 } else { 0.0 }
+    if !x.is_finite() || x.floor() != x || x < min || x >= min + modulus {
+        fail invalid("integer out of range")
+    }
+    x
+}
+
+priv fn utf8(data: [u8]) -> str fails { Fault } {
+    std.text.from_utf8_slice(data) ?? fail invalid("invalid UTF-8; request raw bytes or a binary decoder")
+}
+
+priv fn decoded(data: [u8], d: Decode) -> str fails { Fault } {
+    let ascii = d.format == "ascii"
+    let payload = if d.format == "ieee488.2" { block(data)? } else { data }
+    if !ascii && payload.len() % d.width != 0 { fail invalid("partial binary element") }
+    let tokens: Vec<str> = if ascii { std.text.split(utf8(payload)?.trim(), d.delimiter) } else { [] }
+    let count = if ascii { tokens.len() } else { payload.len() / d.width }
+    if count > 262144 { fail invalid("too many elements; request octet-stream") }
+    if d.kind == "string" {
+        return "{\"values\":${std.json.encode(tokens)},\"count\":$count}"
+    }
+    let values: Vec<f64> = Vec.with_capacity(count)
+    let flags: Vec<bool> = []
+    for i in 0..count {
+        let x = if ascii { number(tokens[i].trim(), d)? } else { binary(payload[(i * d.width)..((i + 1) * d.width)], d) }
+        if d.kind == "boolean" {
+            if x != 0.0 && x != 1.0 { fail invalid("invalid boolean") }
+            flags.push(x == 1.0)
+        } else {
+            let value = x * d.scale + d.offset
+            if !value.is_finite() { fail invalid("non-finite measurement") }
+            values.push(value)
+        }
+    }
+    let json = if d.kind == "boolean" { std.json.encode(flags) } else { std.json.encode(values) }
+    "{\"values\":$json,\"count\":$count}"
+}

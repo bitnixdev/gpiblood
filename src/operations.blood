@@ -1,0 +1,118 @@
+namespace gpiblood
+
+priv const LIMIT: u32 = 1048576u32
+priv const TIMEOUT: u32 = 2000u32
+
+priv struct Operation {
+    action: str
+    command: str
+    decode: Option<Decode>
+}
+
+priv fn operation(c: std.json.Cursor, action: str) -> Operation fails { Fault, std.json.Bad } {
+    let batch = action == "batch"
+    let name = action.clone()
+    let command = ""
+    if batch {
+        fields(c, ["write", "read", "query", "decode"])?
+        let found = false
+        for key in ["write", "read", "query"] {
+            if c.opt_field(key)? is .Some(value) {
+                if found { fail Fault { msg: "one action per batch operation" } }
+                found = true
+                name = key.clone()
+                if name == "read" {
+                    if !value.as_bool()? { fail Fault { msg: "read must be true" } }
+                } else {
+                    command = value.as_str()?
+                }
+            }
+        }
+        if !found { fail Fault { msg: "missing batch action" } }
+    } else if action == "read" {
+        fields(c, ["decode"])?
+    } else {
+        fields(c, ["command", "decode"])?
+        command = c.field("command")?.as_str()?
+    }
+    if name != "read" && command.trim().is_empty() { fail Fault { msg: "empty command" } }
+    let decode: Option<Decode> = match c.opt_field("decode")? {
+        .Some(d) => {
+            if name == "write" { fail Fault { msg: "cannot decode a write" } }
+            .Some(decoder(d)?)
+        },
+        .None => .None,
+    }
+    Operation { action: name, command, decode }
+}
+
+priv fn parse(body: [u8], action: str) -> Vec<Operation> fails { std.json.Bad, Fault } {
+    if body.len() == 0 && action == "read" {
+        return [Operation { action: "read", command: "", decode: .None }]
+    }
+    let stream = std.json.Cursor.new(body)
+    let _ = stream.next_doc()? ?? fail Fault { msg: "expected JSON body" }
+    if stream.next_doc()?.is_some() { fail Fault { msg: "extra JSON document" } }
+    let root = std.json.Cursor.new(body)
+    if action != "batch" { return [operation(root, action)?] }
+    fields(root, ["operations"])?
+    let items = root.field("operations")?
+    let ops: Vec<Operation> = []
+    while items.next_elem()? is .Some(item) {
+        if ops.len() == 16 { fail Fault { msg: "batch limited to 16 operations" } }
+        ops.push(operation(item, action)?)
+    }
+    if ops.is_empty() { fail Fault { msg: "empty batch" } }
+    ops
+}
+
+priv fn execute(gh: GpibHandle, pad: u8, op: Operation, raw: bool) -> http.Body needs { Usb } fails { GpibError, Fault } {
+    if op.action != "read" {
+        let b = std.bytes.of_str(op.command)
+        if !op.command.ends_with("\n") { b.push_byte(10u8) }
+        let n = gpib_write_pad(gh, pad, b.view_of(), TIMEOUT)?
+        if op.action == "write" { return .Text("{\"written\":$n}") }
+    }
+    let data = gpib_read_pad(gh, pad, LIMIT, TIMEOUT)?
+    if raw { return .Bytes(move data) }
+    if op.decode is .Some(d) { return .Text(decoded(data.view_of(), d)?) }
+    let response = utf8(data.view_of())?.trim()
+    .Text("{\"response\":${std.json.encode(response)}}")
+}
+
+priv fn transactions(req: http.Request, gh: GpibHandle, pad: u8, action: str) -> http.Response needs { Usb } fails { GpibError, Fault, std.json.Bad } {
+    let bytes = req.body_bytes()
+    let mime = std.text.split(req.header("content-type") ?? "", ";")
+    let binary_input = mime[0].trim() == "application/octet-stream"
+    if binary_input && action == "write" {
+        if bytes.len() == 0 { fail Fault { msg: "empty write" } }
+        let n = gpib_write_pad(gh, pad, bytes, TIMEOUT)?
+        return json(200, "{\"written\":$n}")
+    }
+    if bytes.len() > 0 && mime[0].trim() != "application/json" {
+        fail Fault { status: 415, msg: "expected application/json" }
+    }
+    let ops = parse(bytes, action)?
+    let raw = (req.header("accept") ?? "") == "application/octet-stream"
+    if raw && (action == "batch" || action == "write" || ops[0].decode.is_some()) {
+        fail Fault { msg: "octet-stream requires read or query without decode" }
+    }
+    let results: Vec<str> = []
+    for i in 0..ops.len() {
+        let body = try {
+            execute(gh, pad, ops[i], raw)?
+        } catch {
+            GpibError { msg } => fail Fault { status: 502, msg: "operation $i: $msg" },
+            Fault { status, msg } => fail Fault { status, msg: "operation $i: $msg" },
+        }
+        match body {
+            .Text(value) => {
+                if action != "batch" { return json(200, value) }
+                results.push(value)
+            },
+            .Bytes(data) => return http.Response.bytes(200, move data),
+            _ => fail Fault { status: 500, msg: "missing result" },
+        }
+    }
+    json(200, "{\"results\":[${std.text.join(results, ",")}]}")
+}

@@ -1,0 +1,88 @@
+namespace gpiblood
+
+priv struct Endpoint {
+    method: http.Method
+    path: str
+    action: str
+    summary: str
+}
+
+priv fn endpoints() -> Vec<Endpoint> {
+    [
+        Endpoint { method: .Get, path: "/", action: "index", summary: "Discovery links" },
+        Endpoint { method: .Get, path: "/openapi.json", action: "schema", summary: "Current API contract" },
+        Endpoint { method: .Get, path: "/bus", action: "bus", summary: "USB adapter and address range" },
+        Endpoint { method: .Get, path: "/devices", action: "devices", summary: "Cached identity responses only; no bus traffic" },
+        Endpoint { method: .Post, path: "/devices/scan", action: "scan", summary: "Send *IDN? to addresses 1-30 and replace cache. Non-responders are omitted. May disturb non-SCPI instruments." },
+        Endpoint { method: .Get, path: "/devices/{address}", action: "device", summary: "Cached identity and links; unscanned addresses allow generic I/O" },
+        Endpoint { method: .Post, path: "/devices/{address}/write", action: "write", summary: "Send command with LF or exact octets with EOI. Can change physical outputs." },
+        Endpoint { method: .Post, path: "/devices/{address}/read", action: "read", summary: "Consume pending response. Empty body allowed." },
+        Endpoint { method: .Post, path: "/devices/{address}/query", action: "query", summary: "Write then read without interleaving. Commands can have side effects." },
+        Endpoint { method: .Post, path: "/devices/{address}/batch", action: "batch", summary: "Validate then run in order without interleaving. Stops on error; no rollback." },
+        Endpoint { method: .Put, path: "/devices/{address}/waveforms/{name}", action: "waveforms", summary: "E4433B only after discovery: overwrite ARBI memory with IQ bytes, then check error queue." },
+        Endpoint { method: .Put, path: "/devices/{address}/bitstreams/{name}", action: "bitstreams", summary: "E4433B only after discovery: overwrite BIT memory with MSB-first bits, then check error queue." },
+    ]
+}
+
+priv const COMPONENTS: str = r##"{
+  "schemas": {
+    "decode":{"type":"object","additionalProperties":false,"properties":{
+      "format":{"enum":["ascii","raw","ieee488.2"],"default":"ascii","description":"IEEE 488.2 definite block with optional LF or CRLF"},
+      "type":{"enum":["u8","i8","u16","i16","u32","i32","f32","f64","boolean","string"],"default":"f64","description":"Strings are ASCII fields only. No scale or offset on strings or booleans."},
+      "delimiter":{"type":"string","minLength":1,"default":","},
+      "endian":{"enum":["big","little"],"default":"big"},
+      "scale":{"type":"number","default":1},"offset":{"type":"number","default":0}
+    }},
+    "command":{"type":"string","minLength":1,"description":"LF appended if absent"},
+    "write":{"type":"object","required":["command"],"additionalProperties":false,"properties":{"command":{"$ref":"#/components/schemas/command"}}},
+    "read":{"type":"object","additionalProperties":false,"properties":{"decode":{"$ref":"#/components/schemas/decode"}}},
+    "query":{"type":"object","required":["command"],"additionalProperties":false,"properties":{"command":{"$ref":"#/components/schemas/command"},"decode":{"$ref":"#/components/schemas/decode"}},"examples":[{"command":"*IDN?"},{"command":":TRAC:DATA? TRACE1","decode":{"format":"ieee488.2","type":"f32","endian":"big"}}]},
+    "batch":{"type":"object","required":["operations"],"additionalProperties":false,"properties":{"operations":{"type":"array","minItems":1,"maxItems":16,"items":{"oneOf":[
+      {"type":"object","required":["write"],"additionalProperties":false,"properties":{"write":{"$ref":"#/components/schemas/command"}}},
+      {"type":"object","required":["read"],"additionalProperties":false,"properties":{"read":{"const":true},"decode":{"$ref":"#/components/schemas/decode"}}},
+      {"type":"object","required":["query"],"additionalProperties":false,"properties":{"query":{"$ref":"#/components/schemas/command"},"decode":{"$ref":"#/components/schemas/decode"}}}
+    ]}}}},
+    "result":{"oneOf":[
+      {"type":"object","required":["written"],"properties":{"written":{"type":"integer"}}},
+      {"type":"object","required":["response"],"properties":{"response":{"type":"string"}}},
+      {"type":"object","required":["values","count"],"properties":{"values":{"type":"array","maxItems":262144,"items":{"type":["number","string","boolean"]}},"count":{"type":"integer"}}}
+    ]},
+    "device":{"type":"object","properties":{"address":{"type":"integer"},"identity":{"type":["string","null"]},"url":{"type":"string"},"operations":{"type":"object","additionalProperties":{"type":"string"}}}}
+  }
+}"##
+
+priv fn schema() -> str {
+    let paths: Vec<str> = []
+    for e in endpoints() {
+        let a = e.action
+        let method = match e.method { .Get => "get", .Put => "put", _ => "post" }
+        let params: Vec<str> = []
+        let inputs: Vec<str> = []
+        if e.path.contains("{address}") {
+            params.push(r##"{"name":"address","in":"path","required":true,"schema":{"type":"integer","minimum":1,"maximum":30}}"##)
+        }
+        if method == "put" {
+            params.push(r##"{"name":"name","in":"path","required":true,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"}}"##)
+        }
+        let octets = r##""application/octet-stream":{"schema":{"type":"string","format":"binary"}}"##
+        if method == "put" || a == "write" { inputs.push(octets.clone()) }
+        if method == "post" && a != "scan" {
+            inputs.push("\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/$a\"}}")
+        }
+        let body = ""
+        if !inputs.is_empty() {
+            body = "\"requestBody\":{\"required\":${a != "read"},\"content\":{${std.text.join(inputs, ",")}}},"
+        }
+        let result = match a {
+            "device" => r##"{"$ref":"#/components/schemas/device"}"##,
+            "devices" | "scan" => r##"{"type":"object","properties":{"devices":{"type":"array","items":{"$ref":"#/components/schemas/device"}}}}"##,
+            "batch" => r##"{"type":"object","properties":{"results":{"type":"array","items":{"$ref":"#/components/schemas/result"}}}}"##,
+            "read" | "query" | "write" | "waveforms" | "bitstreams" => r##"{"$ref":"#/components/schemas/result"}"##,
+            _ => r##"{"type":"object"}"##,
+        }
+        let extra = if a == "read" || a == "query" { ",$octets" } else { "" }
+        let responses = "\"200\":{\"description\":\"Success\",\"content\":{\"application/json\":{\"schema\":$result}$extra}},\"default\":{\"description\":\"Invalid request, unsupported operation, malformed response or bus failure\"}"
+        paths.push("\"${e.path}\":{\"$method\":{\"operationId\":\"$a\",\"summary\":${std.json.encode(e.summary)},\"parameters\":[${std.text.join(params, ",")}],${body}\"responses\":{$responses}}}")
+    }
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"gpiblood\",\"version\":\"current\",\"description\":\"1 MiB bodies and reads. Read/query return trimmed UTF-8, decoded arrays (x * scale + offset), or exact bytes via Accept: application/octet-stream without decode.\"},\"paths\":{${std.text.join(paths, ",")}},\"components\":$COMPONENTS}"
+}

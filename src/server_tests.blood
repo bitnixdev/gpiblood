@@ -1,0 +1,70 @@
+namespace gpiblood
+
+priv const HOST: str = "Host: localhost:4880\r\nContent-Type: application/json"
+
+priv fn response(r: http.Response) -> str {
+    assert r.status == 200
+    match r.body {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+pub fn exercise() needs { Usb } {
+    let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
+    provide { Server(state) } {
+        assert http.call(.Get, "/", HOST).status == 200
+        assert http.call(.Get, "/openapi.json", HOST).status == 200
+        assert http.call(.Post, "/devices/24/write", "Host: evil.invalid", "{}").status == 403
+        assert http.call(.Post, "/devices/24/write", "$HOST\r\nOrigin: https://example.com", "{}").status == 403
+        assert http.call(.Get, "/devices/31", HOST).status == 400
+        assert http.call(.Get, "/devices/0", HOST).status == 400
+        assert http.call(.Put, "/devices/24/waveforms/X", HOST, "abcd").status == 404
+        let bad = r#"{"operations":[{"write":"FORM INT"},{"query":"DATA?","decode":{"type":"bogus"}}]}"#
+        assert http.call(.Post, "/devices/24/batch", HOST, bad).status == 400
+        let trace = response(http.call(.Post, "/devices/24/query", HOST, r#"{"command":"TRAC?","decode":{"format":"ascii","type":"f64"}}"#))
+        assert trace.contains("-9.25") && trace.contains("150")
+        let batch = r#"{"operations":[{"write":"FORM INT"},{"query":"DATA?","decode":{"format":"ieee488.2","type":"i16","scale":0.5,"offset":2}}]}"#
+        let result = response(http.call(.Post, "/devices/24/batch", HOST, batch))
+        assert result.contains("\"results\"") && result.contains("\"count\":2")
+        assert result.contains("[1,6]") || result.contains("[1.0,6.0]")
+        let raw = http.call(.Post, "/devices/24/read", "$HOST\r\nAccept: application/octet-stream")
+        assert raw.status == 200
+        match raw.body {
+            .Bytes(bytes) => assert bytes.len() == 65536,
+            _ => assert false,
+        }
+        assert http.call(.Post, "/devices/24/read", HOST).status == 502
+    }
+    let _ = state.into_inner()
+}
+
+test "gpiblood rejects malformed IEEE blocks and non-finite or partial binary values" {
+    let d = Decode { format: "ieee488.2", kind: "f32", little: true, width: 4, scale: 1.0, offset: 0.0, delimiter: "," }
+    let good: Vec<u8> = [35u8, 49u8, 52u8, 0u8, 0u8, 192u8, 63u8, 13u8, 10u8]
+    let s = decoded(good.view_of(), d) ?? ""
+    assert s.contains("1.5")
+    for i in 0..7 {
+        assert (try decoded(good.view_of()[0..i], d)).is_err()
+    }
+    good[6] = 127u8
+    assert (try decoded(good.view_of(), d)).is_err()
+    good[2] = 51u8
+    assert (try decoded(good.view_of()[0..6], d)).is_err()
+}
+
+pub fn scan_test() needs { Usb } {
+    let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
+    provide { Server(state) } {
+        assert response(http.call(.Get, "/devices", HOST)) == r#"{"devices":[]}"#
+        let found = response(http.call(.Post, "/devices/scan", HOST))
+        assert found.contains("ACME,METER") && found.contains("E4433B")
+        assert !found.contains("/devices/3/")
+        assert response(http.call(.Get, "/devices", HOST)) == found
+        assert !response(http.call(.Get, "/devices/1", HOST)).contains("waveforms")
+        assert response(http.call(.Get, "/devices/2", HOST)).contains("/devices/2/bitstreams/{name}")
+        let binary = "Host: localhost:4880\r\nContent-Type: application/octet-stream"
+        assert http.call(.Put, "/devices/2/bitstreams/X;BAD", binary, "bits").status == 400
+    }
+    let _ = state.into_inner()
+}

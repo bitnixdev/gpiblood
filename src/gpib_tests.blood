@@ -1,0 +1,249 @@
+namespace gpiblood
+
+priv struct GpibMockUsb {
+    bulk_writes: Vec<Vec<u8>>
+    next_bulk_reads: Vec<Vec<u8>>
+    read_cursor: u64
+    open_calls: u32
+}
+
+priv fn gpib_mock_new() -> GpibMockUsb {
+    GpibMockUsb {
+        bulk_writes: [],
+        next_bulk_reads: [],
+        read_cursor: 0,
+        open_calls: 0,
+    }
+}
+
+priv layer Usb.GpibMock(st: view std.sync.Mutex<GpibMockUsb>): Usb {
+    fn open_vid_pid(vid: u16, pid: u16) -> i32 {
+        if vid == GPIB_VID_AGILENT && pid == GPIB_PID_82357A {
+            st.with { m => m.open_calls += 1u32 }
+            1
+        } else {
+            -1
+        }
+    }
+    fn close(handle: i32) { let _ = handle }
+    fn bulk_write(handle: i32, data: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = timeout_ms
+        st.with { m =>
+            let copy: Vec<u8> = Vec.with_capacity(data.len())
+            for i in 0..data.len() {
+                copy.push(data[i])
+            }
+            m.bulk_writes.push(move copy)
+        }
+        data.len().to_i32()
+    }
+    fn bulk_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = timeout_ms
+        st.with { m =>
+            // Auto-reply to WR_REGS / RD_REGS unless a scripted read is queued
+            let last_cmd: u8 = if m.bulk_writes.len() > 0 {
+                let last = m.bulk_writes[m.bulk_writes.len() - 1].view_of()
+                if last.len() > 0 { last[0] } else { 0u8 }
+            } else {
+                0u8
+            }
+            if last_cmd == 0x04u8 {
+                out[0] = 0xFBu8
+                out[1] = 0x00u8
+                return 2
+            }
+            if last_cmd == 0x05u8 {
+                out[0] = 0xFAu8
+                out[1] = 0x00u8
+                out[2] = 0xA8u8
+                return 3
+            }
+            if m.read_cursor < m.next_bulk_reads.len() {
+                let src = m.next_bulk_reads[m.read_cursor].view_of()
+                m.read_cursor += 1
+                let n = if src.len() < out.len() { src.len() } else { out.len() }
+                for i in 0..n {
+                    out[i] = src[i]
+                }
+                return n.to_i32()
+            }
+            0
+        }
+    }
+    fn int_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = timeout_ms
+        if out.len() >= 1 {
+            out[0] = 0x02u8 // AIF_WRITE_COMPLETE
+            return 1
+        }
+        0
+    }
+    fn ctrl_out(handle: i32, req_type: u8, req: u8, value: u16, index: u16, data: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = req_type; let _ = req; let _ = value; let _ = index; let _ = timeout_ms
+        data.len().to_i32()
+    }
+    fn ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = req_type; let _ = req; let _ = index; let _ = timeout_ms
+        if value == 0xB0u16 && out.len() >= 6 {
+            out[0] = 0x4Fu8
+            out[1] = 0u8
+            st.with { m =>
+                let packet = m.bulk_writes[m.bulk_writes.len() - 1].view_of()
+                for i in 0..4 { out[i + 2] = packet[i + 4] }
+            }
+            return 6
+        }
+        if out.len() >= 2 {
+            out[0] = 0x5Fu8
+            out[1] = 0u8
+            return 2
+        }
+        0
+    }
+}
+
+test "gpiblood routes real HTTP requests through the mock 82357 and rejects invalid batches before I/O" {
+    let mock = std.sync.Mutex.new(gpib_mock_new())
+    mock.with { m =>
+        let trace = std.bytes.of_str("-9.25,+1.5E+2\n")
+        trace.push_byte(1u8)
+        m.next_bulk_reads.push(move trace)
+        let block: Vec<u8> = [35u8, 49u8, 52u8, 255u8, 254u8, 0u8, 8u8, 10u8, 1u8]
+        m.next_bulk_reads.push(move block)
+        let raw: Vec<u8> = []
+        raw.resize_u8(65536, 1u8)
+        raw.push(1u8)
+        m.next_bulk_reads.push(move raw)
+        m.next_bulk_reads.push([1u8, 0u8])
+    }
+    provide { Usb.GpibMock(mock) } {
+        exercise()
+    }
+    let m = mock.into_inner()
+    assert m.read_cursor == 4
+    let writes: Vec<str> = []
+    for pkt in m.bulk_writes {
+        if pkt.len() >= 8 && pkt[0] == 1u8 && (pkt[3] & 0x10u8) == 0u8 {
+            writes.push(std.text.from_utf8_slice(pkt.view_of()[8..pkt.len()]) ?? "")
+        }
+    }
+    assert writes.len() == 3
+    assert writes[0] == "TRAC?\n"
+    assert writes[1] == "FORM INT\n"
+    assert writes[2] == "DATA?\n"
+}
+
+test "gpiblood explicit scan advertises uploads only on responding supported instruments" {
+    let mock = std.sync.Mutex.new(gpib_mock_new())
+    mock.with { m =>
+        for id in ["ACME,METER,123,1", "HEWLETT-PACKARD,E4433B,123,2"] {
+            let packet = std.bytes.of_str(id)
+            packet.push(1u8)
+            m.next_bulk_reads.push(move packet)
+        }
+    }
+    provide { Usb.GpibMock(mock) } {
+        scan_test()
+    }
+    let m = mock.into_inner()
+    let queries: u64 = 0
+    for pkt in m.bulk_writes {
+        if pkt.len() == 14 && pkt[0] == 1u8 {
+            assert (std.text.from_utf8_slice(pkt.view_of()[8..14]) ?? "") == "*IDN?\n"
+            queries += 1
+        }
+    }
+    assert queries == 30
+}
+
+test "gpib_parse_ihex parses valid Intel HEX and rejects bad checksum or truncation" {
+    let good = ":04010000214601365D\n:00000001FF\n"
+    let recs = try gpib_parse_ihex(good)
+    assert recs.is_ok()
+    let list = recs.ok().unwrap_or([])
+    assert list.len() == 1
+    assert list[0].addr == 0x0100u16
+    assert list[0].data.len() == 4
+    assert list[0].data[0] == 0x21u8 && list[0].data[3] == 0x36u8
+
+    let bad_csum = ":04010000214601365E\n:00000001FF\n"
+    let r_bad = try gpib_parse_ihex(bad_csum)
+    assert r_bad.is_err()
+
+    let bad_len = ":05010000214601365C\n"
+    let r_len = try gpib_parse_ihex(bad_len)
+    assert r_len.is_err()
+}
+
+test "gpib_open and gpib_query_pad emit 82357A init, IEEE-488 ATN addressing for PAD 24, and strip EOI flag" {
+    let mock = std.sync.Mutex.new(gpib_mock_new())
+    mock.with { m =>
+        // Scripted CMD_READ response: "HP E4433B\n" + trailing ATRF_EOI (0x01)
+        let r: Vec<u8> = [0x48u8, 0x50u8, 0x20u8, 0x45u8, 0x34u8, 0x34u8, 0x33u8, 0x33u8, 0x42u8, 0x0Au8, 0x01u8]
+        m.next_bulk_reads.push(move r)
+    }
+
+    let idn = provide { Usb.GpibMock(mock), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let gh = gpib_open(.None) catch { GpibError { .. } => GpibHandle { usb: -1, pid: 0 } }
+        assert gh.usb == 1
+        let ans = gpib_query_pad(gh, 24u8, "*IDN?", 1000u32) catch { GpibError { .. } => "" }
+        gpib_close(gh)
+        ans
+    }
+    assert idn == "HP E4433B"
+
+    let m = mock.into_inner()
+    // Verify ATN write addressing [UNL=0x3F, UNT=0x5F, MTA0=0x40, MLA24=0x38] was sent
+    let saw_mla24 = false
+    let saw_mta24 = false
+    for i in 0..m.bulk_writes.len() {
+        let pkt = m.bulk_writes[i].view_of()
+        if pkt.len() == 12 && pkt[0] == 0x01u8 && (pkt[3] & 0x10u8) != 0u8 {
+            if pkt[8] == 0x3Fu8 && pkt[9] == 0x5Fu8 && pkt[10] == 0x40u8 && pkt[11] == 0x38u8 {
+                saw_mla24 = true
+            }
+            if pkt[8] == 0x3Fu8 && pkt[9] == 0x5Fu8 && pkt[10] == 0x20u8 && pkt[11] == 0x58u8 {
+                saw_mta24 = true
+            }
+        }
+    }
+    assert saw_mla24 && saw_mta24
+}
+
+test "gpib_upload_bit uses :MEM:DATA:BIT with bit count and gpib_check_err fails on SCPI error" {
+    let mock = std.sync.Mutex.new(gpib_mock_new())
+    mock.with { m =>
+        // First check-err after upload returns +0,"No error"
+        let ok_resp: Vec<u8> = [0x2Bu8, 0x30u8, 0x2Cu8, 0x22u8, 0x4Eu8, 0x6Fu8, 0x22u8, 0x0Au8, 0x01u8]
+        m.next_bulk_reads.push(move ok_resp)
+        // Second explicit check-err returns -321,"Out of memory" then +0,"No error"
+        let err_resp: Vec<u8> = [0x2Du8, 0x33u8, 0x32u8, 0x31u8, 0x2Cu8, 0x22u8, 0x4Fu8, 0x4Fu8, 0x4Du8, 0x22u8, 0x0Au8, 0x01u8]
+        m.next_bulk_reads.push(move err_resp)
+        let ok2: Vec<u8> = [0x2Bu8, 0x30u8, 0x2Cu8, 0x22u8, 0x4Eu8, 0x6Fu8, 0x22u8, 0x0Au8, 0x01u8]
+        m.next_bulk_reads.push(move ok2)
+    }
+
+    let (up_ok, saw_err) = provide { Usb.GpibMock(mock), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let gh = gpib_open(.None) catch { GpibError { .. } => GpibHandle { usb: -1, pid: 0 } }
+        let payload: [u8; 2] = [0xAAu8, 0x55u8]
+        let n = gpib_upload_bit(gh, 24u8, "DMRBER", payload, 1000u32) catch { GpibError { .. } => 0u32 }
+        let err_caught = (try gpib_check_err(gh, 24u8, 1000u32)).is_err()
+        gpib_close(gh)
+        (n > 0u32, err_caught)
+    }
+    assert up_ok && saw_err
+
+    // Confirm wire command starts with `:MEM:DATA:BIT "DMRBER",16,#12`
+    let m = mock.into_inner()
+    let saw_mem_data_bit = false
+    for i in 0..m.bulk_writes.len() {
+        let pkt = m.bulk_writes[i].view_of()
+        if pkt.len() >= 38 && pkt[0] == 0x01u8 && (pkt[3] & 0x10u8) == 0u8 {
+            // Wire payload starts at byte 8: `:MEM:DATA:BIT "DMRBER",16,#12`
+            if pkt[8] == 0x3Au8 && pkt[13] == 0x44u8 && pkt[18] == 0x42u8 && pkt[19] == 0x49u8 && pkt[20] == 0x54u8 {
+                saw_mem_data_bit = true
+            }
+        }
+    }
+    assert saw_mem_data_bit
+}

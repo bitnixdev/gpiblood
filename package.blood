@@ -1,0 +1,32 @@
+Package {
+    name: "gpiblood"
+    src: "src"
+    entry: "gpiblood.main"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    deps: [
+        Dep { name: "http", source: .Git { url: "https://github.com/jasonrm/blood.git", rev: "3bef09c5c62712e6a7556b3717259822a5e32854", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "usb_open_vid_pid",
+            "usb_close",
+            "usb_bulk_write",
+            "usb_bulk_read",
+            "usb_int_read",
+            "usb_ctrl_out",
+            "usb_ctrl_in",
+        ]
+        macos: Link {
+            c_sources: ["c/usb_iokit.c"]
+            frameworks: ["IOKit", "CoreFoundation"]
+        }
+        linux: Link {
+            c_sources: ["c/usb_libusb.c"]
+            libs: ["usb-1.0"]
+        }
+    }
+}
