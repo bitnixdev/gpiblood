@@ -8,6 +8,7 @@ self:
 let
   cfg = config.services.gpiblood;
   usbGroup = "gpiblood-usb";
+  isLoopback = lib.hasPrefix "127." cfg.listenAddress || lib.hasPrefix "[::1]:" cfg.listenAddress;
   products = [
     "0007"
     "0107"
@@ -23,6 +24,12 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.gpiblood;
       defaultText = lib.literalExpression "gpiblood.packages.\${pkgs.stdenv.hostPlatform.system}.gpiblood";
       description = "The gpiblood executable to run.";
+    };
+    listenAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:4880";
+      example = "0.0.0.0:4880";
+      description = "Socket address and port (`addr:port` or `[addr]:port`) for gpiblood to listen on.";
     };
     firmwareFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
@@ -44,7 +51,11 @@ in
       after = [ "systemd-udevd.service" ];
       serviceConfig = {
         ExecStart =
-          lib.getExe cfg.package + lib.optionalString (cfg.firmwareFile != null) " --fw %d/firmware.hex";
+          lib.getExe cfg.package
+          + lib.optionalString (
+            cfg.listenAddress != "127.0.0.1:4880"
+          ) " --listen ${lib.escapeShellArg cfg.listenAddress}"
+          + lib.optionalString (cfg.firmwareFile != null) " --fw %d/firmware.hex";
         LoadCredential = lib.optional (
           cfg.firmwareFile != null
         ) "firmware.hex:${toString cfg.firmwareFile}";
@@ -64,9 +75,12 @@ in
         ProtectControlGroups = true;
         RestrictAddressFamilies = [
           "AF_INET"
+          "AF_INET6"
           "AF_UNIX"
           "AF_NETLINK"
         ];
+      }
+      // lib.optionalAttrs isLoopback {
         IPAddressDeny = "any";
         IPAddressAllow = "localhost";
       };

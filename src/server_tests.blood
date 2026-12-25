@@ -12,7 +12,7 @@ priv fn response(r: http.Response) -> str {
 
 pub fn exercise() needs { Usb } {
     let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
-    provide { Server(state) } {
+    provide { Server(state, std.sys.SocketAddr.localhost(4880u16)) } {
         assert http.call(.Get, "/", HOST).status == 200
         assert http.call(.Get, "/openapi.json", HOST).status == 200
         assert http.call(.Post, "/devices/24/write", "Host: evil.invalid", "{}").status == 403
@@ -55,7 +55,7 @@ test "gpiblood rejects malformed IEEE blocks and non-finite or partial binary va
 
 pub fn scan_test() needs { Usb } {
     let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
-    provide { Server(state) } {
+    provide { Server(state, std.sys.SocketAddr.localhost(4880u16)) } {
         assert response(http.call(.Get, "/devices", HOST)) == r#"{"devices":[]}"#
         let found = response(http.call(.Post, "/devices/scan", HOST))
         assert found.contains("ACME,METER") && found.contains("E4433B")
@@ -67,4 +67,41 @@ pub fn scan_test() needs { Usb } {
         assert http.call(.Put, "/devices/2/bitstreams/X;BAD", binary, "bits").status == 400
     }
     let _ = state.into_inner()
+}
+
+test "parse_listen validates addr:port literals and rejects port 0 or malformed input" {
+    let v4 = parse_listen("127.0.0.1:4880")?
+    assert v4.port() == 4880u16 && is_loopback(v4)
+    let any4 = parse_listen("0.0.0.0:9000")?
+    assert any4.port() == 9000u16 && !is_loopback(any4)
+    let v6 = parse_listen("[::1]:4880")?
+    assert v6.port() == 4880u16 && is_loopback(v6)
+    let any6 = parse_listen("[::]:4880")?
+    assert any6.port() == 4880u16 && !is_loopback(any6)
+    assert (try parse_listen("127.0.0.1:0")).is_err()
+    assert (try parse_listen("127.0.0.1")).is_err()
+    assert (try parse_listen("notanip:4880")).is_err()
+}
+
+pub fn listen_host_test() needs { Usb } fails { Fault } {
+    let local_addr = parse_listen("127.0.0.1:9000")?
+    let net_addr = parse_listen("0.0.0.0:4880")?
+
+    let local = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
+    provide { Server(local, local_addr) } {
+        assert http.call(.Get, "/", "Host: 127.0.0.1:9000").status == 200
+        assert http.call(.Get, "/", "Host: localhost:9000").status == 200
+        assert http.call(.Get, "/", "Host: 127.0.0.1:4880").status == 403
+        assert http.call(.Get, "/", "Host: atkinson:9000").status == 403
+        assert http.call(.Get, "/", "Host: localhost:9000\r\nOrigin: https://example.com").status == 403
+    }
+    let _ = local.into_inner()
+
+    let net = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
+    provide { Server(net, net_addr) } {
+        assert http.call(.Get, "/", "Host: atkinson:4880").status == 200
+        assert http.call(.Get, "/", "Host: 10.0.0.5:4880").status == 200
+        assert http.call(.Get, "/", "Host: atkinson:4880\r\nOrigin: https://example.com").status == 403
+    }
+    let _ = net.into_inner()
 }

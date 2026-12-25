@@ -98,7 +98,39 @@ priv fn dispatch(req: http.Request, mut state: Bus, action: str) -> http.Respons
     transactions(req, state.handle, pad, action)?
 }
 
-priv layer Server(state: view std.sync.Mutex<Bus>): http.App needs { Usb } {
+priv const DEFAULT_LISTEN: str = "127.0.0.1:4880"
+
+priv fn parse_listen(raw: str) -> std.sys.SocketAddr fails { Fault } {
+    let addr = try {
+        std.sys.SocketAddr.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail Fault { msg: "invalid listen address (expected addr:port or [addr]:port): $raw" }
+    }
+    if addr.port() == 0u16 {
+        fail Fault { msg: "listen port must be 1-65535: $raw" }
+    }
+    addr
+}
+
+priv fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => (ip.bits() >> 24) == 127u32,
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn host_allowed(listen: std.sys.SocketAddr, host: str) -> bool {
+    if !is_loopback(listen) {
+        return true
+    }
+    let port = listen.port()
+    if host == "127.0.0.1:$port" || host == "localhost:$port" || host == "[::1]:$port" {
+        return true
+    }
+    port == 80u16 && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
+}
+
+priv layer Server(state: view std.sync.Mutex<Bus>, listen: std.sys.SocketAddr): http.App needs { Usb } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let list = endpoints()
         for i in 0..list.len() {
@@ -110,8 +142,9 @@ priv layer Server(state: view std.sync.Mutex<Bus>): http.App needs { Usb } {
     fn handle(mut req: http.Request) -> http.Response {
         if req.match_status != 200u16 { return problem(req.match_status, "unknown route or method") }
         let host = req.header("host") ?? ""
-        if (host != "127.0.0.1:4880" && host != "localhost:4880") || req.header("origin").is_some() {
-            return problem(403, "local non-browser clients only")
+        if req.header("origin").is_some() || !host_allowed(listen, host) {
+            let msg = if is_loopback(listen) { "local non-browser clients only" } else { "non-browser clients only" }
+            return problem(403, msg)
         }
         let list = endpoints()
         let action = list[req.route_id.to_u64()].action
@@ -130,7 +163,7 @@ priv layer Server(state: view std.sync.Mutex<Bus>): http.App needs { Usb } {
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, UsbRaw, FirmwareRaw, Usb.Live } {
         let args = std.os.args()
-        let usage = "usage: gpiblood [--fw adapter.hex | --schema | --help]"
+        let usage = "usage: gpiblood [--listen addr:port] [--fw adapter.hex] | --schema | --help"
         if args.len() == 1 && args[0] == "--help" {
             std.sys.Stdio.eprintln(usage)
             return 0u8
@@ -140,13 +173,27 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             return 0u8
         }
         let fw: Option<str> = .None
-        if args.len() == 2 && args[0] == "--fw" {
-            fw = .Some(args[1].clone())
-        } else if args.len() != 0 {
-            std.sys.Stdio.eprintln(usage)
-            return 2u8
+        let listen_raw = DEFAULT_LISTEN
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--fw" && i + 1 < args.len() {
+                fw = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--listen" && i + 1 < args.len() {
+                listen_raw = args[i + 1].clone()
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln(usage)
+                return 2u8
+            }
         }
-        let listener = http.listen(4880)?
+        let listen_addr = parse_listen(listen_raw) catch {
+            Fault { msg, .. } => {
+                std.sys.Stdio.eprintln("gpiblood: $msg")
+                return 2u8
+            }
+        }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move listener) ?? () }
         let gh = gpib_open(fw) catch {
             GpibError { msg } => {
@@ -159,8 +206,8 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
         defer { let _ = state.into_inner() }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
-        provide { Server(state) } {
-            std.sys.Stdio.eprintln("gpiblood listening on http://127.0.0.1:4880/")
+        provide { Server(state, listen_addr) } {
+            std.sys.Stdio.eprintln("gpiblood listening on http://${listen_addr.text()}/")
             http.serve_on_signals(listener, signals, http.ServeOptions { max_conns: 16 }, { _ => .Continue })?
         }
         0u8

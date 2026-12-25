@@ -361,3 +361,11 @@ test "gpib_ensure_fw still requires --fw for uninitialized 82357B" {
     let m = mock.into_inner()
     assert !m.reset_asserted && m.ctrl_addrs.len() == 0
 }
+
+test "Server enforces port-scoped Host on loopback and allows network Host while rejecting Origin" {
+    let mock = std.sync.Mutex.new(gpib_mock_new())
+    defer { let _ = mock.into_inner() }
+    provide { Usb.GpibMock(mock) } {
+        listen_host_test()?
+    }
+}

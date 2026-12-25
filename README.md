@@ -12,6 +12,7 @@ The flake supports x86-64 and AArch64 Linux (libusb) and Apple Silicon macOS
 ```sh
 nix run . -- --schema     # Print OpenAPI without touching USB
 nix run .                 # Serve on http://127.0.0.1:4880/ (auto-loads 82357A firmware if needed)
+nix run . -- --listen 0.0.0.0:4880
 nix run . -- --fw /path/to/adapter.hex
 ```
 
@@ -22,10 +23,11 @@ Run `blood test` for mock USB and HTTP tests, or `blood build -o gpiblood`.
 
 Starting the server takes control of the bus (IFC and REN). Stop other
 controllers first. The adapter stays open until shutdown. Use Ctrl-C to stop.
-Only trusted local processes should have access: any command, even a query,
-can change physical outputs. The server binds 127.0.0.1:4880, checks Host,
-rejects Origin, and does not authenticate local clients. Do not expose it via
-a proxy or tunnel.
+Only trusted clients should have access: any command, even a query, can change
+physical outputs. By default the server binds `127.0.0.1:4880`, checks `Host`,
+rejects `Origin`, and does not authenticate clients. Pass `--listen addr:port`
+(or `[addr]:port`) to bind another interface or port on a trusted network;
+browser `Origin` requests remain rejected.
 
 ## NixOS
 
@@ -37,6 +39,7 @@ Include the module in your NixOS configuration:
   imports = [ inputs.gpiblood.nixosModules.default ];
   services.gpiblood = {
     enable = true;
+    # listenAddress = "0.0.0.0:4880";
     # firmwareFile = "/etc/gpiblood/82357a_fw.hex";
   };
 }
