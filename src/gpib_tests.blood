@@ -248,6 +248,35 @@ test "gpib_upload_bit uses :MEM:DATA:BIT with bit count and gpib_check_err fails
     assert saw_mem_data_bit
 }
 
+test "gpib_write_pad chunks large transfers into 16 KB blocks with EOI only on final chunk" {
+    let mock = std.sync.Mutex.new(gpib_mock_new())
+    let payload: Vec<u8> = Vec.with_capacity(40000)
+    for i in 0..40000 {
+        payload.push((i & 0xFF).to_u8())
+    }
+    let total = provide { Usb.GpibMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let gh = gpib_open(.None) catch { GpibError { .. } => GpibHandle { usb: -1, pid: 0 } }
+        let n = gpib_write_pad(gh, 24u8, payload.view_of(), 15000u32) catch { GpibError { .. } => 0u32 }
+        gpib_close(gh)
+        n
+    }
+    assert total == 40000u32
+
+    let m = mock.into_inner()
+    let data_chunks: Vec<u64> = []
+    let eoi_flags: Vec<bool> = []
+    for i in 0..m.bulk_writes.len() {
+        let pkt = m.bulk_writes[i].view_of()
+        if pkt.len() >= 8 && pkt[0] == 0x01u8 && (pkt[3] & 0x10u8) == 0u8 {
+            data_chunks.push(pkt.len() - 8)
+            eoi_flags.push((pkt[3] & 0x01u8) != 0u8)
+        }
+    }
+    assert data_chunks.len() == 3
+    assert data_chunks[0] == 16384 && data_chunks[1] == 16384 && data_chunks[2] == 7232
+    assert !eoi_flags[0] && !eoi_flags[1] && eoi_flags[2]
+}
+
 priv struct FwMockUsb {
     active_pid: u16
     post_pid: u16

@@ -2,6 +2,7 @@ namespace gpiblood
 
 priv const LIMIT: u32 = 1048576u32
 priv const TIMEOUT: u32 = 2000u32
+priv const UPLOAD_TIMEOUT: u32 = 15000u32
 
 priv struct Operation {
     action: str
@@ -86,7 +87,7 @@ priv fn transactions(req: http.Request, gh: GpibHandle, pad: u8, action: str) ->
     let binary_input = mime[0].trim() == "application/octet-stream"
     if binary_input && action == "write" {
         if bytes.len() == 0 { fail Fault { msg: "empty write" } }
-        let n = gpib_write_pad(gh, pad, bytes, TIMEOUT)?
+        let n = gpib_write_pad(gh, pad, bytes, UPLOAD_TIMEOUT)?
         return json(200, "{\"written\":$n}")
     }
     if bytes.len() > 0 && mime[0].trim() != "application/json" {

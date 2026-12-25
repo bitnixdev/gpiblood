@@ -80,6 +80,8 @@ priv const AUX_RSV2: u8 = 0x18u8
 // IEEE-488 bus commands
 priv const GPIB_UNL: u8 = 0x3Fu8
 priv const GPIB_UNT: u8 = 0x5Fu8
+priv const GPIB_SDC: u8 = 0x04u8
+priv const WRITE_CHUNK_MAX: u64 = 16384u64
 priv const GPIB_MTA_BASE: u8 = 0x40u8
 priv const GPIB_MLA_BASE: u8 = 0x20u8
 priv const CONTROLLER_PAD: u8 = 0u8
@@ -446,6 +448,20 @@ priv fn gpib_generic_write(
         | (status[5].to_u32() << 24)
 }
 
+priv fn gpib_clear_device(gh: GpibHandle, pad: u8) needs { Usb } {
+    let cmd: [u8; 4] = [
+        GPIB_UNL,
+        GPIB_UNT,
+        GPIB_MLA_BASE | (pad & 0x1Fu8),
+        GPIB_SDC,
+    ]
+    try {
+        let _ = gpib_generic_write(gh, cmd, true, false, 1000u32)?
+    } catch {
+        GpibError { .. } => {}
+    }
+}
+
 pub fn gpib_write_pad(gh: GpibHandle, pad: u8, data: [u8], timeout_ms: u32) -> u32 needs { Usb } fails { GpibError } {
     let cmd: [u8; 4] = [
         GPIB_UNL,
@@ -454,11 +470,31 @@ pub fn gpib_write_pad(gh: GpibHandle, pad: u8, data: [u8], timeout_ms: u32) -> u
         GPIB_MLA_BASE | (pad & 0x1Fu8),
     ]
     let _ = gpib_generic_write(gh, cmd, true, false, timeout_ms)?
-    let written = gpib_generic_write(gh, data, false, true, timeout_ms)?
-    if written.to_u64() != data.len() {
-        fail GpibError { msg: "short GPIB write: $written of ${data.len()} bytes" }
+    if data.len() == 0 {
+        return 0u32
     }
-    written
+    let total: u32 = 0u32
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem = data.len() - off
+        let chunk_len = if rem > WRITE_CHUNK_MAX { WRITE_CHUNK_MAX } else { rem }
+        let is_last = off + chunk_len == data.len()
+        let written = try {
+            gpib_generic_write(gh, data[off..off + chunk_len], false, is_last, timeout_ms)?
+        } catch {
+            GpibError { msg } => {
+                gpib_clear_device(gh, pad)
+                fail GpibError { msg: msg }
+            }
+        }
+        if written.to_u64() != chunk_len {
+            gpib_clear_device(gh, pad)
+            fail GpibError { msg: "short GPIB write: ${total + written} of ${data.len()} bytes" }
+        }
+        total += written
+        off += chunk_len
+    }
+    total
 }
 
 pub fn gpib_read_pad(gh: GpibHandle, pad: u8, max_len: u32, timeout_ms: u32) -> Vec<u8> needs { Usb } fails { GpibError } {

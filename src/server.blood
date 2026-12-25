@@ -68,9 +68,9 @@ priv fn upload(req: http.Request, state: Bus, pad: u8, action: str) -> http.Resp
         }
     }
     let n = if action == "waveforms" {
-        gpib_upload_arb(state.handle, pad, name, data, TIMEOUT)?
+        gpib_upload_arb(state.handle, pad, name, data, UPLOAD_TIMEOUT)?
     } else {
-        gpib_upload_bit(state.handle, pad, name, data, TIMEOUT)?
+        gpib_upload_bit(state.handle, pad, name, data, UPLOAD_TIMEOUT)?
     }
     json(200, "{\"written\":$n}")
 }
