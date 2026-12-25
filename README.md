@@ -11,7 +11,7 @@ The flake supports x86-64 and AArch64 Linux (libusb) and Apple Silicon macOS
 
 ```sh
 nix run . -- --schema     # Print OpenAPI without touching USB
-nix run .                 # Serve on http://127.0.0.1:4880/
+nix run .                 # Serve on http://127.0.0.1:4880/ (auto-loads 82357A firmware if needed)
 nix run . -- --fw /path/to/adapter.hex
 ```
 
@@ -46,9 +46,11 @@ Here `inputs` is the enclosing flake's input set. The module uses the pinned
 package unless you set `services.gpiblood.package`. It grants a dynamic
 service user USB access through udev rules limited to the four documented
 adapter IDs (before and after firmware upload). No firewall ports are opened.
-If firmware is needed, supply the appropriate Intel HEX file yourself. The
-service receives it as a systemd credential; use an absolute string path
-rather than a Nix path literal to keep it out of the store.
+If an uninitialized 82357A (`0957:0007`) is attached, `gpiblood` automatically
+loads its bundled firmware before opening the bus. To override it or supply
+firmware for an 82357B, set `firmwareFile` (received as a systemd credential;
+use an absolute string path rather than a Nix path literal to keep it out of
+the store).
 
 After switching, reconnect an already attached adapter to apply the udev
 permissions. The service retries failed startups every ten seconds. Use

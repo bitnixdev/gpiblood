@@ -14,6 +14,11 @@ pub extern service UsbRaw {
     fn usb_ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32 = "usb_ctrl_in"
 }
 
+pub extern service FirmwareRaw {
+    fn fw_82357a_len() -> u64 = "gpiblood_fw_82357a_len"
+    fn fw_82357a_copy(mut out: [u8]) -> u64 = "gpiblood_fw_82357a_copy"
+}
+
 pub service Usb {
     fn open_vid_pid(vid: u16, pid: u16) -> i32
     fn close(handle: i32)

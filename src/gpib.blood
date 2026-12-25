@@ -199,7 +199,26 @@ priv fn gpib_probe_pid(pid: u16) -> bool needs { Usb } {
     }
 }
 
-pub fn gpib_ensure_fw(fw_path: Option<str>) -> u16 needs { Usb, std.sys.Fs, std.sys.Clock } fails { GpibError } {
+priv fn gpib_builtin_fw(pre_pid: u16) -> Option<str> needs { FirmwareRaw } fails { GpibError } {
+    if pre_pid != GPIB_PID_82357A_PREINIT {
+        return .None
+    }
+    let len = FirmwareRaw.fw_82357a_len()
+    let buf: Vec<u8> = []
+    buf.resize_u8(len, 0u8)
+    let copied = FirmwareRaw.fw_82357a_copy(mut buf.view_of_mut())
+    if copied != len {
+        fail GpibError { msg: "built-in 82357A firmware copy truncated" }
+    }
+    let text = try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => fail GpibError { msg: "built-in 82357A firmware is not valid UTF-8" }
+    }
+    .Some(text)
+}
+
+pub fn gpib_ensure_fw(fw_path: Option<str>) -> u16 needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError } {
     if gpib_probe_pid(GPIB_PID_82357A) {
         return GPIB_PID_82357A
     }
@@ -226,14 +245,17 @@ pub fn gpib_ensure_fw(fw_path: Option<str>) -> u16 needs { Usb, std.sys.Fs, std.
         fail GpibError { msg: "no Agilent 82357A/B USB device found" }
     }
 
-    let .Some(path) = fw_path else {
-        fail GpibError { msg: "found uninitialized 82357 (0957:${hex_u16(pre_pid)}); pass --fw <82357a_fw.hex>" }
-    }
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail GpibError { msg: "failed to read firmware hex: $path" }
-        std.Malformed { .. } => fail GpibError { msg: "firmware hex is not valid UTF-8: $path" }
+    let text = match fw_path {
+        .Some(path) => try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail GpibError { msg: "failed to read firmware hex: $path" }
+            std.Malformed { .. } => fail GpibError { msg: "firmware hex is not valid UTF-8: $path" }
+        },
+        .None => match gpib_builtin_fw(pre_pid)? {
+            .Some(builtin) => builtin,
+            .None => fail GpibError { msg: "found uninitialized 82357 (0957:${hex_u16(pre_pid)}); pass --fw <adapter.hex>" },
+        },
     }
     let records = gpib_parse_ihex(text)?
 
@@ -298,7 +320,7 @@ priv fn gpib_read_reg(h: i32, reg: u8) -> u8 needs { Usb } fails { GpibError } {
     resp[2]
 }
 
-pub fn gpib_open(fw_path: Option<str>) -> GpibHandle needs { Usb, std.sys.Fs, std.sys.Clock } fails { GpibError } {
+pub fn gpib_open(fw_path: Option<str>) -> GpibHandle needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError } {
     let pid = gpib_ensure_fw(fw_path)?
     let h = Usb.open_vid_pid(GPIB_VID_AGILENT, pid)
     if h < 1 {

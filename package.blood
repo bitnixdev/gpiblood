@@ -19,7 +19,12 @@ Package {
             "usb_int_read",
             "usb_ctrl_out",
             "usb_ctrl_in",
+            "gpiblood_fw_82357a_len",
+            "gpiblood_fw_82357a_copy",
         ]
+        common: Link {
+            c_sources: ["c/firmware.c"]
+        }
         macos: Link {
             c_sources: ["c/usb_iokit.c"]
             frameworks: ["IOKit", "CoreFoundation"]

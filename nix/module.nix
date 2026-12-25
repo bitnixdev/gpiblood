@@ -28,7 +28,7 @@ in
       type = lib.types.nullOr lib.types.path;
       default = null;
       example = "/etc/gpiblood/82357a_fw.hex";
-      description = "Absolute path to the adapter's Intel HEX firmware, if required. Supply a string to keep the file outside the Nix store.";
+      description = "Absolute path to an Intel HEX firmware file to override the built-in 82357A firmware or supply firmware for an 82357B. Supply a string to keep the file outside the Nix store.";
     };
   };
 

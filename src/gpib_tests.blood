@@ -183,7 +183,7 @@ test "gpib_open and gpib_query_pad emit 82357A init, IEEE-488 ATN addressing for
         m.next_bulk_reads.push(move r)
     }
 
-    let idn = provide { Usb.GpibMock(mock), std.sys.MemFs, std.sys.Clock.Fixed } {
+    let idn = provide { Usb.GpibMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
         let gh = gpib_open(.None) catch { GpibError { .. } => GpibHandle { usb: -1, pid: 0 } }
         assert gh.usb == 1
         let ans = gpib_query_pad(gh, 24u8, "*IDN?", 1000u32) catch { GpibError { .. } => "" }
@@ -223,7 +223,7 @@ test "gpib_upload_bit uses :MEM:DATA:BIT with bit count and gpib_check_err fails
         m.next_bulk_reads.push(move ok2)
     }
 
-    let (up_ok, saw_err) = provide { Usb.GpibMock(mock), std.sys.MemFs, std.sys.Clock.Fixed } {
+    let (up_ok, saw_err) = provide { Usb.GpibMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
         let gh = gpib_open(.None) catch { GpibError { .. } => GpibHandle { usb: -1, pid: 0 } }
         let payload: [u8; 2] = [0xAAu8, 0x55u8]
         let n = gpib_upload_bit(gh, 24u8, "DMRBER", payload, 1000u32) catch { GpibError { .. } => 0u32 }
@@ -246,4 +246,118 @@ test "gpib_upload_bit uses :MEM:DATA:BIT with bit count and gpib_check_err fails
         }
     }
     assert saw_mem_data_bit
+}
+
+priv struct FwMockUsb {
+    active_pid: u16
+    post_pid: u16
+    cpucs: u16
+    ctrl_addrs: Vec<u16>
+    ctrl_bytes: u64
+    reset_asserted: bool
+    reset_released: bool
+}
+
+priv layer Usb.FwMock(st: view std.sync.Mutex<FwMockUsb>): Usb {
+    fn open_vid_pid(vid: u16, pid: u16) -> i32 {
+        if vid != GPIB_VID_AGILENT {
+            return -1
+        }
+        st.with { m =>
+            if pid == m.active_pid { 1 } else { -1 }
+        }
+    }
+    fn close(handle: i32) { let _ = handle }
+    fn bulk_write(handle: i32, data: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = timeout_ms
+        data.len().to_i32()
+    }
+    fn bulk_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = out; let _ = timeout_ms
+        0
+    }
+    fn int_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = out; let _ = timeout_ms
+        0
+    }
+    fn ctrl_out(handle: i32, req_type: u8, req: u8, value: u16, index: u16, data: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = req_type; let _ = req; let _ = index; let _ = timeout_ms
+        st.with { m =>
+            if value == m.cpucs && data.len() == 1 && data[0] == 1u8 {
+                m.reset_asserted = true
+            } else if value == m.cpucs && data.len() == 1 && data[0] == 0u8 {
+                m.reset_released = true
+                m.active_pid = m.post_pid
+            } else {
+                m.ctrl_addrs.push(value)
+                m.ctrl_bytes += data.len()
+            }
+        }
+        data.len().to_i32()
+    }
+    fn ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = handle; let _ = req_type; let _ = req; let _ = value; let _ = index; let _ = out; let _ = timeout_ms
+        0
+    }
+}
+
+test "gpib_ensure_fw auto-loads bundled 82357A firmware when pre-init device is present" {
+    let mock = std.sync.Mutex.new(FwMockUsb {
+        active_pid: GPIB_PID_82357A_PREINIT,
+        post_pid: GPIB_PID_82357A,
+        cpucs: 0x7F92u16,
+        ctrl_addrs: [],
+        ctrl_bytes: 0,
+        reset_asserted: false,
+        reset_released: false,
+    })
+    let pid = provide { Usb.FwMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
+        gpib_ensure_fw(.None) catch { GpibError { .. } => 0u16 }
+    }
+    assert pid == GPIB_PID_82357A
+    let m = mock.into_inner()
+    assert m.reset_asserted && m.reset_released
+    assert m.ctrl_addrs.len() == 487
+    assert m.ctrl_bytes > 4000
+}
+
+test "gpib_ensure_fw honors explicit --fw override over bundled 82357A firmware" {
+    let mock = std.sync.Mutex.new(FwMockUsb {
+        active_pid: GPIB_PID_82357A_PREINIT,
+        post_pid: GPIB_PID_82357A,
+        cpucs: 0x7F92u16,
+        ctrl_addrs: [],
+        ctrl_bytes: 0,
+        reset_asserted: false,
+        reset_released: false,
+    })
+    let pid = provide { Usb.FwMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = try std.sys.write_text("/custom.hex", ":04010000214601365D\n:00000001FF\n")
+        gpib_ensure_fw(.Some("/custom.hex")) catch { GpibError { .. } => 0u16 }
+    }
+    assert pid == GPIB_PID_82357A
+    let m = mock.into_inner()
+    assert m.reset_asserted && m.reset_released
+    assert m.ctrl_addrs.len() == 1 && m.ctrl_addrs[0] == 0x0100u16
+    assert m.ctrl_bytes == 4
+}
+
+test "gpib_ensure_fw still requires --fw for uninitialized 82357B" {
+    let mock = std.sync.Mutex.new(FwMockUsb {
+        active_pid: GPIB_PID_82357B_PREINIT,
+        post_pid: GPIB_PID_82357B,
+        cpucs: 0xE600u16,
+        ctrl_addrs: [],
+        ctrl_bytes: 0,
+        reset_asserted: false,
+        reset_released: false,
+    })
+    let err_msg = provide { Usb.FwMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let msg = ""
+        let _ = gpib_ensure_fw(.None) catch { GpibError { msg: m } => { msg = m; 0u16 } }
+        msg
+    }
+    assert err_msg.contains("0x0518") && err_msg.contains("--fw")
+    let m = mock.into_inner()
+    assert !m.reset_asserted && m.ctrl_addrs.len() == 0
 }

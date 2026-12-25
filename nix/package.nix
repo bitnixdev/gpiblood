@@ -15,6 +15,7 @@ let
       ../package.lock
       ../src
       ../c
+      ../firmware
     ];
   };
   deps =

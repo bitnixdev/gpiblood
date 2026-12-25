@@ -128,7 +128,7 @@ priv layer Server(state: view std.sync.Mutex<Bus>): http.App needs { Usb } {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, UsbRaw, Usb.Live } {
+    provide { std.sys.Host, UsbRaw, FirmwareRaw, Usb.Live } {
         let args = std.os.args()
         let usage = "usage: gpiblood [--fw adapter.hex | --schema | --help]"
         if args.len() == 1 && args[0] == "--help" {
