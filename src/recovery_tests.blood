@@ -1,0 +1,515 @@
+namespace gpiblood
+
+priv struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+priv fn rng_range(mut r: Rng, bound: u64) -> u64 {
+    rng_next(mut r) % bound
+}
+
+priv const FAULT_NONE: u32 = 0u32
+priv const FAULT_WRITE_TIMEOUT: u32 = 1u32
+priv const FAULT_WRITE_INT_ERR: u32 = 2u32
+priv const FAULT_READ_TIMEOUT: u32 = 3u32
+priv const FAULT_READ_PIPE_ERR: u32 = 4u32
+priv const FAULT_HANDLE_DEAD: u32 = 5u32
+priv const FAULT_FW_RESET: u32 = 6u32
+priv const FAULT_UNPLUG_TRANSIENT: u32 = 7u32
+
+priv struct Sim82357 {
+    next_handle: i32
+    open_handle: i32
+    active_pid: u16
+    adapter_present: bool
+    handle_dead: bool
+    bus_wedged: bool
+    bulk_in_pending_flush: bool
+    pending_cmd: u8
+    last_write_len: u32
+    fault: u32
+    int_read_calls: u32
+    aborts_seen: u32
+    tca_seen: u32
+    spaceball_resets: u32
+    ifc_pulses: u32
+    reopens: u32
+    fw_uploads: u32
+    stale_flush_corruptions: u32
+    next_response: Vec<u8>
+    capture_writes: bool
+    bulk_writes: Vec<Vec<u8>>
+}
+
+priv fn sim_new() -> Sim82357 {
+    Sim82357 {
+        next_handle: 1,
+        open_handle: 1,
+        active_pid: GPIB_PID_82357A,
+        adapter_present: true,
+        handle_dead: false,
+        bus_wedged: false,
+        bulk_in_pending_flush: false,
+        pending_cmd: 0u8,
+        last_write_len: 0u32,
+        fault: FAULT_NONE,
+        int_read_calls: 0u32,
+        aborts_seen: 0u32,
+        tca_seen: 0u32,
+        spaceball_resets: 0u32,
+        ifc_pulses: 0u32,
+        reopens: 0u32,
+        fw_uploads: 0u32,
+        stale_flush_corruptions: 0u32,
+        next_response: [],
+        capture_writes: false,
+        bulk_writes: [],
+    }
+}
+
+priv layer Usb.Sim(st: view std.sync.Mutex<Sim82357>): Usb {
+    fn open_vid_pid(vid: u16, pid: u16) -> i32 {
+        if vid != GPIB_VID_AGILENT {
+            return -1
+        }
+        st.with { s =>
+            if !s.adapter_present || pid != s.active_pid {
+                return -1
+            }
+            s.next_handle += 1
+            s.open_handle = s.next_handle
+            s.handle_dead = false
+            s.bulk_in_pending_flush = false
+            if pid == GPIB_PID_82357A {
+                s.reopens += 1u32
+            }
+            s.open_handle
+        }
+    }
+
+    fn close(handle: i32) {
+        st.with { s =>
+            if s.open_handle == handle {
+                s.open_handle = 0
+            }
+        }
+    }
+
+    fn bulk_write(handle: i32, data: [u8], timeout_ms: u32) -> i32 {
+        let _ = timeout_ms
+        st.with { s =>
+            if !s.adapter_present || handle != s.open_handle || s.handle_dead {
+                return -4
+            }
+            if data.len() == 0 {
+                return 0
+            }
+            if s.capture_writes {
+                let copy: Vec<u8> = Vec.with_capacity(data.len())
+                for k in 0..data.len() {
+                    copy.push(data[k])
+                }
+                s.bulk_writes.push(move copy)
+            }
+            let cmd = data[0]
+            s.pending_cmd = cmd
+            if cmd == 0x01u8 && data.len() >= 8 {
+                s.last_write_len = data[4].to_u32()
+                    | (data[5].to_u32() << 8)
+                    | (data[6].to_u32() << 16)
+                    | (data[7].to_u32() << 24)
+            } else if cmd == 0x04u8 && data.len() >= 4 {
+                let pairs = data[1].to_u64()
+                for i in 0..pairs {
+                    let off = 2 + i * 2
+                    if off + 1 < data.len() {
+                        let reg = data[off]
+                        let val = data[off + 1]
+                        if reg == 0x0Cu8 && val == 0x01u8 {
+                            s.spaceball_resets += 1u32
+                            s.bus_wedged = false
+                            s.bulk_in_pending_flush = false
+                        }
+                        if reg == 0x03u8 && val == 0x0Cu8 {
+                            s.tca_seen += 1u32
+                        }
+                        if reg == 0x03u8 && val == 0x8Fu8 {
+                            s.ifc_pulses += 1u32
+                            s.bus_wedged = false
+                        }
+                    }
+                }
+            }
+            data.len().to_i32()
+        }
+    }
+
+    fn bulk_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = timeout_ms
+        st.with { s =>
+            if !s.adapter_present || handle != s.open_handle || s.handle_dead {
+                return -4
+            }
+            // If XA_FLUSH left a flushed packet in bulk-IN, the next bulk_read consumes it.
+            // If that read is for WR_REGS/RD_REGS instead of a drain, record corruption!
+            if s.bulk_in_pending_flush {
+                s.bulk_in_pending_flush = false
+                if s.pending_cmd == 0x04u8 || s.pending_cmd == 0x05u8 {
+                    s.stale_flush_corruptions += 1u32
+                }
+                if out.len() >= 1 {
+                    out[0] = 0x00u8
+                }
+                return 1
+            }
+            if s.pending_cmd == 0x04u8 {
+                if s.fault == FAULT_READ_PIPE_ERR {
+                    s.handle_dead = true
+                    s.fault = FAULT_NONE
+                    return -4
+                }
+                out[0] = 0xFBu8
+                out[1] = 0x00u8
+                return 2
+            }
+            if s.pending_cmd == 0x05u8 {
+                out[0] = 0xFAu8
+                out[1] = 0x00u8
+                out[2] = 0xA8u8
+                return 3
+            }
+            if s.pending_cmd == 0x03u8 {
+                if s.fault == FAULT_READ_TIMEOUT {
+                    s.fault = FAULT_NONE
+                    return -3
+                }
+                if s.fault == FAULT_READ_PIPE_ERR {
+                    s.handle_dead = true
+                    s.fault = FAULT_NONE
+                    return -4
+                }
+                let src = s.next_response.view_of()
+                let n = if src.len() < out.len() { src.len() } else { out.len() }
+                for i in 0..n {
+                    out[i] = src[i]
+                }
+                return n.to_i32()
+            }
+            0
+        }
+    }
+
+    fn int_read(handle: i32, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = timeout_ms
+        st.with { s =>
+            s.int_read_calls += 1u32
+            if !s.adapter_present || handle != s.open_handle || s.handle_dead {
+                return -4
+            }
+            if s.bus_wedged {
+                return -3
+            }
+            if s.fault == FAULT_WRITE_TIMEOUT {
+                s.bus_wedged = true
+                s.fault = FAULT_NONE
+                return -3
+            }
+            if s.fault == FAULT_WRITE_INT_ERR {
+                s.bus_wedged = true
+                s.fault = FAULT_NONE
+                return -4
+            }
+            if out.len() >= 1 {
+                out[0] = 0x02u8
+                return 1
+            }
+            0
+        }
+    }
+
+    fn ctrl_out(handle: i32, req_type: u8, req: u8, value: u16, index: u16, data: [u8], timeout_ms: u32) -> i32 {
+        let _ = req_type; let _ = req; let _ = index; let _ = timeout_ms
+        st.with { s =>
+            if !s.adapter_present || handle != s.open_handle {
+                return -4
+            }
+            if value == 0x7F92u16 && data.len() == 1 && data[0] == 0u8 {
+                s.active_pid = GPIB_PID_82357A
+                s.fw_uploads += 1u32
+            }
+            data.len().to_i32()
+        }
+    }
+
+    fn ctrl_in(handle: i32, req_type: u8, req: u8, value: u16, index: u16, mut out: [u8], timeout_ms: u32) -> i32 {
+        let _ = req_type; let _ = req; let _ = timeout_ms
+        st.with { s =>
+            if !s.adapter_present || handle != s.open_handle || s.handle_dead {
+                return -4
+            }
+            if value == 0xA0u16 {
+                s.aborts_seen += 1u32
+                if index == 1u16 {
+                    s.bulk_in_pending_flush = true
+                }
+                if out.len() >= 2 {
+                    out[0] = 0x5Fu8
+                    out[1] = if index == 1u16 { 0x05u8 } else { 0x00u8 }
+                    return 2
+                }
+            }
+            if value == 0xB0u16 && out.len() >= 6 {
+                out[0] = 0x4Fu8
+                out[1] = 0u8
+                out[2] = (s.last_write_len & 0xFFu32).to_u8()
+                out[3] = ((s.last_write_len >> 8) & 0xFFu32).to_u8()
+                out[4] = ((s.last_write_len >> 16) & 0xFFu32).to_u8()
+                out[5] = ((s.last_write_len >> 24) & 0xFFu32).to_u8()
+                return 6
+            }
+            0
+        }
+    }
+}
+
+priv fn sim_set_ok_resp(sim: view std.sync.Mutex<Sim82357>, text: str) {
+    sim.with { s =>
+        let r = std.bytes.of_str(text)
+        r.push_byte(0x0Au8)
+        r.push_byte(0x01u8) // ATRF_EOI
+        s.next_response = move r
+    }
+}
+
+test "property: stateful Server recovers from all 7 fault classes across 60 seeded operations without restart" {
+    let sim = std.sync.Mutex.new(sim_new())
+    sim_set_ok_resp(sim, "HEWLETT-PACKARD,ESG-D4000B,US40050123,B.03.86")
+    let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: GPIB_PID_82357A }))
+    let rng = Rng { state: 0x5EED82357u64 }
+    let hdr = "Host: localhost:4880\r\nContent-Type: application/json"
+
+    let fault_hits: u32 = 0u32
+    let recoveries_verified: u32 = 0u32
+
+    provide { Usb.Sim(sim), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Server(state, std.sys.SocketAddr.localhost(4880u16)) } {
+            for step in 0..60 {
+                let pad = (rng_range(mut rng, 30) + 1).to_u8()
+                let op = rng_range(mut rng, 4)
+
+                // Inject a fault on every other step across all 7 fault classes
+                let inject = if (step % 2) == 0 {
+                    ((step / 2) % 7 + 1).to_u32()
+                } else {
+                    FAULT_NONE
+                }
+
+                if inject != FAULT_NONE {
+                    sim.with { s =>
+                        if inject == FAULT_HANDLE_DEAD {
+                            s.handle_dead = true
+                        } else if inject == FAULT_FW_RESET {
+                            s.handle_dead = true
+                            s.active_pid = GPIB_PID_82357A_PREINIT
+                        } else if inject == FAULT_UNPLUG_TRANSIENT {
+                            s.adapter_present = false
+                        } else {
+                            s.fault = inject
+                        }
+                    }
+                    // Faulty operation must fail cleanly with 502 (never hang or corrupt)
+                    let fail_resp = if inject == FAULT_READ_TIMEOUT || inject == FAULT_READ_PIPE_ERR {
+                        http.call(.Post, "/devices/$pad/query", hdr, r#"{"command":"*IDN?"}"#)
+                    } else if op == 0 {
+                        http.call(.Post, "/devices/$pad/write", hdr, r#"{"command":":FREQ:CW 446.0MHz"}"#)
+                    } else {
+                        http.call(.Post, "/devices/$pad/query", hdr, r#"{"command":"*IDN?"}"#)
+                    }
+                    assert fail_resp.status == 502
+                    fault_hits += 1u32
+
+                    // If adapter was transiently unplugged, plug it back in before next request
+                    if inject == FAULT_UNPLUG_TRANSIENT {
+                        sim.with { s => s.adapter_present = true }
+                    }
+                } else {
+                    // Clean follow-up operation MUST succeed immediately after prior fault!
+                    let ok_resp = if op == 0 {
+                        http.call(.Post, "/devices/$pad/write", hdr, r#"{"command":":FREQ:CW 446.0MHz"}"#)
+                    } else if op == 1 {
+                        http.call(.Post, "/devices/$pad/query", hdr, r#"{"command":"*IDN?"}"#)
+                    } else if op == 2 {
+                        http.call(.Post, "/devices/$pad/read", hdr)
+                    } else {
+                        http.call(.Post, "/devices/$pad/batch", hdr, r#"{"operations":[{"write":":FREQ:CW 446.0MHz"},{"query":":FREQ:CW?"}]}"#)
+                    }
+                    assert ok_resp.status == 200
+                    recoveries_verified += 1u32
+                }
+            }
+        }
+    }
+
+    let _ = state.into_inner()
+    let s = sim.into_inner()
+    assert fault_hits == 30u32
+    assert recoveries_verified == 30u32
+    // Invariant: XA_FLUSH drain prevents WR_REGS from ever reading a stale flush packet
+    assert s.stale_flush_corruptions == 0u32
+    // Verify all recovery tiers actually exercised
+    assert s.spaceball_resets > 0u32
+    assert s.ifc_pulses > 0u32
+    assert s.reopens > 0u32
+    assert s.fw_uploads > 0u32
+}
+
+test "property: gpib_generic_write honors timeout budget on -3 and fails fast on -4 with abort and TCA" {
+    let timeouts: [u32; 11] = [0u32, 1u32, 50u32, 200u32, 499u32, 500u32, 501u32, 1999u32, 2000u32, 3500u32, 15000u32]
+    for i in 0..timeouts.len() {
+        let tmo = timeouts[i]
+        let expected_tries: u32 = if tmo == 0u32 {
+            1u32
+        } else {
+            let step = if tmo < 500u32 { tmo } else { 500u32 }
+            (tmo + step - 1u32) / step
+        }
+
+        // Timeout (-3) case: tries == expected_tries, abort + TCA emitted
+        let sim_tmo = std.sync.Mutex.new(sim_new())
+        sim_tmo.with { s => s.fault = FAULT_WRITE_TIMEOUT }
+        let msg_tmo = provide { Usb.Sim(sim_tmo) } {
+            let m = ""
+            let gh = GpibHandle { usb: 1, pid: GPIB_PID_82357A }
+            let _ = gpib_write_pad(gh, 24u8, std.bytes.of_str(":FREQ:CW 446MHz\n").view_of(), tmo) catch {
+                GpibError { msg } => { m = msg; 0u32 }
+            }
+            m
+        }
+        let st_tmo = sim_tmo.into_inner()
+        assert msg_tmo.contains("timed out")
+        assert st_tmo.int_read_calls == expected_tries
+        assert st_tmo.aborts_seen >= 1u32
+        assert st_tmo.tca_seen >= 1u32
+
+        // Hard error (-4) case: fails on first try (never spins!), abort + TCA emitted
+        let sim_err = std.sync.Mutex.new(sim_new())
+        sim_err.with { s => s.fault = FAULT_WRITE_INT_ERR }
+        let msg_err = provide { Usb.Sim(sim_err) } {
+            let m = ""
+            let gh = GpibHandle { usb: 1, pid: GPIB_PID_82357A }
+            let _ = gpib_write_pad(gh, 24u8, std.bytes.of_str(":FREQ:CW 446MHz\n").view_of(), tmo) catch {
+                GpibError { msg } => { m = msg; 0u32 }
+            }
+            m
+        }
+        let st_err = sim_err.into_inner()
+        assert msg_err.contains("interrupt read failed")
+        assert st_err.int_read_calls == 1u32
+        assert st_err.aborts_seen >= 1u32
+        assert st_err.tca_seen >= 1u32
+    }
+}
+
+test "property: gpib_write_pad preserves exact bytes, 16KB chunk bound, EOI-on-last-only, and ATN PAD across seeded inputs" {
+    let rng = Rng { state: 0xC0FFEE4882u64 }
+    let edge_sizes: [u64; 8] = [0, 1, 2, 16383, 16384, 16385, 32768, 32769]
+
+    for case_idx in 0..32 {
+        let len = if case_idx < edge_sizes.len() {
+            edge_sizes[case_idx]
+        } else {
+            rng_range(mut rng, 49152) + 1
+        }
+        let pad = (rng_range(mut rng, 30) + 1).to_u8()
+        let payload: Vec<u8> = Vec.with_capacity(len)
+        for k in 0..len {
+            payload.push((rng_next(mut rng) & 0xFF).to_u8())
+        }
+
+        let sim = std.sync.Mutex.new(sim_new())
+        sim.with { s => s.capture_writes = true }
+        let written = provide { Usb.Sim(sim) } {
+            let gh = GpibHandle { usb: 1, pid: GPIB_PID_82357A }
+            gpib_write_pad(gh, pad, payload.view_of(), 5000u32) catch { GpibError { .. } => 999999u32 }
+        }
+        assert written.to_u64() == len
+
+        let m = sim.into_inner()
+        // First bulk write must be ATN addressing [UNL, UNT, MTA0, MLA(pad)]
+        assert m.bulk_writes.len() >= 1
+        let atn = m.bulk_writes[0].view_of()
+        assert atn.len() == 12 && atn[0] == 0x01u8 && (atn[3] & 0x10u8) != 0u8
+        assert atn[8] == 0x3Fu8 && atn[9] == 0x5Fu8 && atn[10] == 0x40u8 && atn[11] == (0x20u8 | pad)
+
+        // Reconstruct wire data chunks and check bounds + EOI
+        let reconstructed: Vec<u8> = Vec.with_capacity(len)
+        let chunk_count = m.bulk_writes.len() - 1
+        if len == 0 {
+            assert chunk_count == 0
+        } else {
+            assert chunk_count >= 1
+            for c in 0..chunk_count {
+                let pkt = m.bulk_writes[1 + c].view_of()
+                assert pkt.len() > 8 && pkt[0] == 0x01u8 && (pkt[3] & 0x10u8) == 0u8
+                let clen = pkt.len() - 8
+                assert clen <= 16384
+                let eoi = (pkt[3] & 0x01u8) != 0u8
+                assert eoi == (c + 1 == chunk_count)
+                for b in 8..pkt.len() {
+                    reconstructed.push(pkt[b])
+                }
+            }
+        }
+        assert reconstructed.len() == payload.len()
+        for k in 0..len {
+            assert reconstructed[k] == payload[k]
+        }
+    }
+}
+
+test "POST /bus/recover resets wedged controller (Tier 1) and reopens dead handle with firmware reload (Tier 2)" {
+    let sim = std.sync.Mutex.new(sim_new())
+    sim_set_ok_resp(sim, "HP,E4433B,0,1")
+    let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: GPIB_PID_82357A }))
+    let hdr = "Host: localhost:4880\r\nContent-Type: application/json"
+
+    provide { Usb.Sim(sim), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { Server(state, std.sys.SocketAddr.localhost(4880u16)) } {
+            // Tier 1: bus wedged, handle alive -> soft reset + IFC (reopened: false)
+            sim.with { s => s.bus_wedged = true }
+            let r1 = http.call(.Post, "/bus/recover", hdr)
+            assert r1.status == 200
+            let b1 = match r1.body { .Text(t) => t.clone(), _ => "" }
+            assert b1.contains("\"recovered\":true") && b1.contains("\"reopened\":false")
+            assert http.call(.Post, "/devices/24/query", hdr, r#"{"command":"*IDN?"}"#).status == 200
+
+            // Tier 2: handle dead + dropped to pre-init PID -> reopen + firmware reload (reopened: true)
+            sim.with { s =>
+                s.handle_dead = true
+                s.active_pid = GPIB_PID_82357A_PREINIT
+            }
+            let r2 = http.call(.Post, "/bus/recover", hdr)
+            assert r2.status == 200
+            let b2 = match r2.body { .Text(t) => t.clone(), _ => "" }
+            assert b2.contains("\"recovered\":true") && b2.contains("\"reopened\":true")
+            assert http.call(.Post, "/devices/24/query", hdr, r#"{"command":"*IDN?"}"#).status == 200
+        }
+    }
+
+    let _ = state.into_inner()
+    let s = sim.into_inner()
+    assert s.spaceball_resets >= 2u32
+    assert s.ifc_pulses >= 2u32
+    assert s.open_handle > 1
+    assert s.fw_uploads == 1u32
+}

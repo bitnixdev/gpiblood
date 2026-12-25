@@ -153,6 +153,11 @@ int32_t usb_int_read(int32_t handle, uint8_t *out, size_t len, uint32_t timeout_
     }
     int transferred = 0;
     int rc = libusb_interrupt_transfer(slot->dev, slot->int_in_ep, out, (int)len, &transferred, timeout_ms);
+    if (rc == LIBUSB_ERROR_PIPE) {
+        libusb_clear_halt(slot->dev, slot->int_in_ep);
+        transferred = 0;
+        rc = libusb_interrupt_transfer(slot->dev, slot->int_in_ep, out, (int)len, &transferred, timeout_ms);
+    }
     if (rc != 0) {
         return (rc == LIBUSB_ERROR_TIMEOUT) ? -3 : -4;
     }
@@ -234,6 +239,18 @@ int32_t usb_bulk_read(int32_t handle, uint8_t *out, size_t len, uint32_t timeout
         &transferred,
         timeout_ms
     );
+    if (rc == LIBUSB_ERROR_PIPE) {
+        libusb_clear_halt(slot->dev, slot->bulk_in_ep);
+        transferred = 0;
+        rc = libusb_bulk_transfer(
+            slot->dev,
+            slot->bulk_in_ep,
+            out,
+            (int)len,
+            &transferred,
+            timeout_ms
+        );
+    }
     if (rc != 0) {
         return (rc == LIBUSB_ERROR_TIMEOUT) ? -3 : -4;
     }

@@ -12,6 +12,7 @@ priv fn endpoints() -> Vec<Endpoint> {
         Endpoint { method: .Get, path: "/", action: "index", summary: "Discovery links" },
         Endpoint { method: .Get, path: "/openapi.json", action: "schema", summary: "Current API contract" },
         Endpoint { method: .Get, path: "/bus", action: "bus", summary: "USB adapter and address range" },
+        Endpoint { method: .Post, path: "/bus/recover", action: "recover", summary: "Reset 82357 controller with IFC/REN; reopens USB handle and reloads firmware if needed." },
         Endpoint { method: .Get, path: "/devices", action: "devices", summary: "Cached identity responses only; no bus traffic" },
         Endpoint { method: .Post, path: "/devices/scan", action: "scan", summary: "Send *IDN? to addresses 1-30 and replace cache. Non-responders are omitted. May disturb non-SCPI instruments." },
         Endpoint { method: .Get, path: "/devices/{address}", action: "device", summary: "Cached identity and links; unscanned addresses allow generic I/O" },
@@ -66,7 +67,7 @@ priv fn schema() -> str {
         }
         let octets = r##""application/octet-stream":{"schema":{"type":"string","format":"binary"}}"##
         if method == "put" || a == "write" { inputs.push(octets.clone()) }
-        if method == "post" && a != "scan" {
+        if method == "post" && a != "scan" && a != "recover" {
             inputs.push("\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/$a\"}}")
         }
         let body = ""

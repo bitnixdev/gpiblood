@@ -10,7 +10,7 @@ priv fn response(r: http.Response) -> str {
     }
 }
 
-pub fn exercise() needs { Usb } {
+pub fn exercise() needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } {
     let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
     provide { Server(state, std.sys.SocketAddr.localhost(4880u16)) } {
         assert http.call(.Get, "/", HOST).status == 200
@@ -53,7 +53,7 @@ test "gpiblood rejects malformed IEEE blocks and non-finite or partial binary va
     assert (try decoded(good.view_of()[0..6], d)).is_err()
 }
 
-pub fn scan_test() needs { Usb } {
+pub fn scan_test() needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } {
     let state = std.sync.Mutex.new(bus(GpibHandle { usb: 1, pid: 263 }))
     provide { Server(state, std.sys.SocketAddr.localhost(4880u16)) } {
         assert response(http.call(.Get, "/devices", HOST)) == r#"{"devices":[]}"#
@@ -83,7 +83,7 @@ test "parse_listen validates addr:port literals and rejects port 0 or malformed 
     assert (try parse_listen("notanip:4880")).is_err()
 }
 
-pub fn listen_host_test() needs { Usb } fails { Fault } {
+pub fn listen_host_test() needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { Fault } {
     let local_addr = parse_listen("127.0.0.1:9000")?
     let net_addr = parse_listen("0.0.0.0:4880")?
 

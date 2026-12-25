@@ -116,7 +116,7 @@ test "gpiblood routes real HTTP requests through the mock 82357 and rejects inva
         m.next_bulk_reads.push(move raw)
         m.next_bulk_reads.push([1u8, 0u8])
     }
-    provide { Usb.GpibMock(mock) } {
+    provide { Usb.GpibMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
         exercise()
     }
     let m = mock.into_inner()
@@ -142,7 +142,7 @@ test "gpiblood explicit scan advertises uploads only on responding supported ins
             m.next_bulk_reads.push(move packet)
         }
     }
-    provide { Usb.GpibMock(mock) } {
+    provide { Usb.GpibMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
         scan_test()
     }
     let m = mock.into_inner()
@@ -394,7 +394,7 @@ test "gpib_ensure_fw still requires --fw for uninitialized 82357B" {
 test "Server enforces port-scoped Host on loopback and allows network Host while rejecting Origin" {
     let mock = std.sync.Mutex.new(gpib_mock_new())
     defer { let _ = mock.into_inner() }
-    provide { Usb.GpibMock(mock) } {
+    provide { Usb.GpibMock(mock), FirmwareRaw, std.sys.MemFs, std.sys.Clock.Fixed } {
         listen_host_test()?
     }
 }

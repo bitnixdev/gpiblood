@@ -97,6 +97,12 @@ pub struct GpibHandle {
     pub pid: u16
 }
 
+@derive(Copy)
+pub struct GpibRecovery {
+    pub handle: GpibHandle
+    pub reopened: bool
+}
+
 priv fn gpib_hex_nibble(b: u8) -> Option<u8> {
     if b >= 0x30u8 && b <= 0x39u8 {
         .Some(b - 0x30u8)
@@ -281,10 +287,21 @@ pub fn gpib_ensure_fw(fw_path: Option<str>) -> u16 needs { Usb, FirmwareRaw, std
     }
 }
 
-priv fn gpib_abort(h: i32, flush: bool) needs { Usb } {
+priv fn gpib_abort(h: i32, flush: bool) -> bool needs { Usb } {
     let idx: u16 = if flush { 1u16 } else { 0u16 }
     let buf: [u8; 2] = [0u8; 2]
-    let _ = Usb.ctrl_in(h, 0xC0u8, CTRL_REQ, XFER_ABORT, idx, mut buf, 200u32)
+    let r = Usb.ctrl_in(h, 0xC0u8, CTRL_REQ, XFER_ABORT, idx, mut buf, 200u32)
+    let expected: u8 = (XFER_ABORT & 0xFFu16).to_u8() ^ 0xFFu8
+    r >= 2 && buf[0] == expected && (buf[1] == 0u8 || (flush && buf[1] == 0x05u8))
+}
+
+priv fn gpib_take_control_async(h: i32) needs { Usb } {
+    let tca: [u8; 2] = [REG_AUXCR, AUX_TCA]
+    try {
+        gpib_write_regs_raw(h, tca)?
+    } catch {
+        GpibError { .. } => {}
+    }
 }
 
 priv fn gpib_write_regs_raw(h: i32, pairs: [u8]) needs { Usb } fails { GpibError } {
@@ -322,15 +339,8 @@ priv fn gpib_read_reg(h: i32, reg: u8) -> u8 needs { Usb } fails { GpibError } {
     resp[2]
 }
 
-pub fn gpib_open(fw_path: Option<str>) -> GpibHandle needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError } {
-    let pid = gpib_ensure_fw(fw_path)?
-    let h = Usb.open_vid_pid(GPIB_VID_AGILENT, pid)
-    if h < 1 {
-        fail GpibError { msg: "failed to open initialized 82357 (0957:${hex_u16(pid)}, err=$h)" }
-    }
-    errdefer Usb.close(h)
-
-    gpib_abort(h, false)
+priv fn gpib_init_controller(h: i32) needs { Usb, std.sys.Clock } fails { GpibError } {
+    let _ = gpib_abort(h, false)
     let reset_pairs: [u8; 4] = [
         REG_LED_CONTROL, FAIL_LED_ON,
         REG_RESET_TO_POWERUP, RESET_SPACEBALL,
@@ -376,8 +386,35 @@ pub fn gpib_open(fw_path: Option<str>) -> GpibHandle needs { Usb, FirmwareRaw, s
     std.sys.Clock.sleep(std.time.millis(1i64))
     gpib_write_regs_raw(h, ifc_off)?
     gpib_write_regs_raw(h, ren_on)?
+}
 
+pub fn gpib_open(fw_path: Option<str>) -> GpibHandle needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError } {
+    let pid = gpib_ensure_fw(fw_path)?
+    let h = Usb.open_vid_pid(GPIB_VID_AGILENT, pid)
+    if h < 1 {
+        fail GpibError { msg: "failed to open initialized 82357 (0957:${hex_u16(pid)}, err=$h)" }
+    }
+    errdefer Usb.close(h)
+
+    gpib_init_controller(h)?
     GpibHandle { usb: h, pid: pid }
+}
+
+pub fn gpib_recover(gh: GpibHandle, fw_path: Option<str>) -> GpibRecovery needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError } {
+    if gh.usb >= 1 {
+        let soft_ok = try {
+            gpib_init_controller(gh.usb)?
+            true
+        } catch {
+            GpibError { .. } => false,
+        }
+        if soft_ok {
+            return GpibRecovery { handle: gh, reopened: false }
+        }
+        gpib_close(gh)
+    }
+    let fresh = gpib_open(fw_path)?
+    GpibRecovery { handle: fresh, reopened: true }
 }
 
 pub fn gpib_close(gh: GpibHandle) needs { Usb } {
@@ -415,25 +452,46 @@ priv fn gpib_generic_write(
 
     let w = Usb.bulk_write(gh.usb, out.view_of(), timeout_ms)
     if w < 0 || w.to_u64() != out.len() {
-        gpib_abort(gh.usb, false)
+        let _ = gpib_abort(gh.usb, false)
+        gpib_take_control_async(gh.usb)
         fail GpibError { msg: "82357 CMD_WRITE bulk out failed (err=$w)" }
     }
 
-    // Wait for AIF_WRITE_COMPLETE on Interrupt IN pipe
+    // Wait for AIF_WRITE_COMPLETE on Interrupt IN pipe within timeout_ms
+    let step_ms: u32 = if timeout_ms == 0u32 {
+        50u32
+    } else if timeout_ms < 500u32 {
+        timeout_ms
+    } else {
+        500u32
+    }
+    let max_tries: u32 = if timeout_ms == 0u32 {
+        1u32
+    } else {
+        (timeout_ms + step_ms - 1u32) / step_ms
+    }
     let int_buf: [u8; 8] = [0u8; 8]
+    let hard_err: i32 = 0
     let got_done = loop (tries: u32 = 0u32) {
-        if tries >= 12u32 {
+        if tries >= max_tries {
             break false
         }
-        let step_ms: u32 = if timeout_ms < 500u32 { timeout_ms } else { 500u32 }
         let rn = Usb.int_read(gh.usb, mut int_buf, step_ms)
         if rn > 0 && (int_buf[0] & AIF_WRITE_COMPLETE) != 0u8 {
             break true
         }
+        if rn < 0 && rn != -3 {
+            hard_err = rn
+            break false
+        }
         continue(tries + 1u32)
     }
     if !got_done {
-        gpib_abort(gh.usb, false)
+        let _ = gpib_abort(gh.usb, false)
+        gpib_take_control_async(gh.usb)
+        if hard_err != 0 {
+            fail GpibError { msg: "82357 GPIB write interrupt read failed (err=$hard_err)" }
+        }
         fail GpibError { msg: "82357 GPIB write timed out waiting for WRITE_COMPLETE" }
     }
 
@@ -519,7 +577,10 @@ pub fn gpib_read_pad(gh: GpibHandle, pad: u8, max_len: u32, timeout_ms: u32) -> 
     ]
     let w = Usb.bulk_write(gh.usb, req, timeout_ms)
     if w != 9 {
-        gpib_abort(gh.usb, true)
+        let _ = gpib_abort(gh.usb, true)
+        let drain: [u8; 512] = [0u8; 512]
+        let _ = Usb.bulk_read(gh.usb, mut drain, 100u32)
+        gpib_take_control_async(gh.usb)
         fail GpibError { msg: "82357 CMD_READ bulk out failed (err=$w)" }
     }
 
@@ -530,7 +591,13 @@ pub fn gpib_read_pad(gh: GpibHandle, pad: u8, max_len: u32, timeout_ms: u32) -> 
     raw.resize_u8(capacity, 0u8)
     let n = Usb.bulk_read(gh.usb, mut raw.items.slice_mut(0, capacity), timeout_ms)
     if n <= 0 {
-        gpib_abort(gh.usb, true)
+        let _ = gpib_abort(gh.usb, true)
+        // Drain flushed bulk-IN packet so subsequent WR_REGS does not read stale data.
+        let drain: [u8; 512] = [0u8; 512]
+        let dn = Usb.bulk_read(gh.usb, mut drain, 100u32)
+        if dn < 0 {
+            let _ = gpib_abort(gh.usb, false)
+        }
     }
     let tca: [u8; 2] = [REG_AUXCR, AUX_TCA]
     gpib_write_regs_raw(gh.usb, tca)?

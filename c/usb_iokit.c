@@ -22,6 +22,7 @@ typedef struct {
     IOUSBDeviceInterface300 **dev;
     IOUSBInterfaceInterface300 **iface;
     CFRunLoopSourceRef async_src;
+    CFRunLoopRef async_rl;
     uint8_t bulk_out_pipe;
     uint8_t bulk_in_pipe;
     uint8_t int_in_pipe;
@@ -157,6 +158,7 @@ static int32_t finish_open(
     slot->dev = dev;
     slot->iface = iface;
     slot->async_src = NULL;
+    slot->async_rl = NULL;
     slot->bulk_out_pipe = bulk_out_pipe;
     slot->bulk_in_pipe = bulk_in_pipe;
     slot->int_in_pipe = 0;
@@ -312,45 +314,66 @@ int32_t usb_int_read(int32_t handle, uint8_t *out, size_t len, uint32_t timeout_
         return -2;
     }
 
+    CFRunLoopRef cur_rl = CFRunLoopGetCurrent();
     if (slot->async_src == NULL) {
         CFRunLoopSourceRef src = NULL;
         IOReturn kr = (*slot->iface)->CreateInterfaceAsyncEventSource(slot->iface, &src);
         if (kr != kIOReturnSuccess || src == NULL) {
             return -4;
         }
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopDefaultMode);
+        CFRunLoopAddSource(cur_rl, src, kCFRunLoopDefaultMode);
         slot->async_src = src;
+        slot->async_rl = cur_rl;
+    } else if (slot->async_rl != cur_rl) {
+        if (slot->async_rl != NULL) {
+            CFRunLoopRemoveSource(slot->async_rl, slot->async_src, kCFRunLoopDefaultMode);
+        }
+        CFRunLoopAddSource(cur_rl, slot->async_src, kCFRunLoopDefaultMode);
+        slot->async_rl = cur_rl;
     }
 
-    iokit_async_ctx_t ctx;
-    ctx.done = 0;
-    ctx.result = kIOReturnAborted;
-    ctx.transferred = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        iokit_async_ctx_t ctx;
+        ctx.done = 0;
+        ctx.result = kIOReturnAborted;
+        ctx.transferred = 0;
 
-    IOReturn kr = (*slot->iface)->ReadPipeAsync(
-        slot->iface,
-        slot->int_in_pipe,
-        out,
-        (UInt32)len,
-        iokit_int_read_cb,
-        &ctx
-    );
-    if (kr != kIOReturnSuccess) {
-        return -4;
-    }
+        IOReturn kr = (*slot->iface)->ReadPipeAsync(
+            slot->iface,
+            slot->int_in_pipe,
+            out,
+            (UInt32)len,
+            iokit_int_read_cb,
+            &ctx
+        );
+        if (kr == kIOUSBPipeStalled && attempt == 0) {
+            (*slot->iface)->ClearPipeStallBothEnds(slot->iface, slot->int_in_pipe);
+            continue;
+        }
+        if (kr != kIOReturnSuccess) {
+            return -4;
+        }
 
-    double secs = (timeout_ms == 0) ? 0.05 : ((double)timeout_ms / 1000.0);
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, false);
+        double secs = (timeout_ms == 0) ? 0.05 : ((double)timeout_ms / 1000.0);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, false);
 
-    if (!ctx.done) {
-        (*slot->iface)->AbortPipe(slot->iface, slot->int_in_pipe);
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
-        return -3;
+        if (!ctx.done) {
+            (*slot->iface)->AbortPipe(slot->iface, slot->int_in_pipe);
+            for (int drain = 0; drain < 10 && !ctx.done; drain++) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+            }
+            return -3;
+        }
+        if (ctx.result == kIOUSBPipeStalled && attempt == 0) {
+            (*slot->iface)->ClearPipeStallBothEnds(slot->iface, slot->int_in_pipe);
+            continue;
+        }
+        if (ctx.result != kIOReturnSuccess) {
+            return (ctx.result == kIOUSBTransactionTimeout) ? -3 : -4;
+        }
+        return (int32_t)ctx.transferred;
     }
-    if (ctx.result != kIOReturnSuccess) {
-        return (ctx.result == kIOUSBTransactionTimeout) ? -3 : -4;
-    }
-    return (int32_t)ctx.transferred;
+    return -4;
 }
 
 static io_iterator_t matching_usb_devices(void) {
@@ -374,9 +397,11 @@ void usb_close(int32_t handle) {
     }
 
     if (slot->async_src != NULL) {
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), slot->async_src, kCFRunLoopDefaultMode);
+        CFRunLoopRef rl = (slot->async_rl != NULL) ? slot->async_rl : CFRunLoopGetCurrent();
+        CFRunLoopRemoveSource(rl, slot->async_src, kCFRunLoopDefaultMode);
         CFRelease(slot->async_src);
         slot->async_src = NULL;
+        slot->async_rl = NULL;
     }
 
     release_interface(slot->iface);
@@ -447,7 +472,23 @@ int32_t usb_bulk_read(int32_t handle, uint8_t *out, size_t len, uint32_t timeout
         timeout_ms,
         timeout_ms
     );
+    if (kr == kIOUSBPipeStalled) {
+        (*slot->iface)->ClearPipeStallBothEnds(slot->iface, slot->bulk_in_pipe);
+        size = (UInt32)len;
+        kr = (*slot->iface)->ReadPipeTO(
+            slot->iface,
+            slot->bulk_in_pipe,
+            out,
+            &size,
+            timeout_ms,
+            timeout_ms
+        );
+    }
     if (kr != kIOReturnSuccess) {
+        if (kr == kIOUSBTransactionTimeout &&
+            (*slot->iface)->GetPipeStatus(slot->iface, slot->bulk_in_pipe) == kIOUSBPipeStalled) {
+            (*slot->iface)->ClearPipeStallBothEnds(slot->iface, slot->bulk_in_pipe);
+        }
         return (kr == kIOUSBTransactionTimeout) ? -3 : -4;
     }
     return (int32_t)size;

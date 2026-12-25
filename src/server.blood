@@ -10,13 +10,19 @@ priv fn problem(status: u16, msg: str) -> http.Response {
 
 priv struct Bus {
     handle: GpibHandle
+    fw_path: Option<str>
+    needs_recovery: bool
     identities: Vec<str>
 }
 
-priv fn bus(handle: GpibHandle) -> Bus {
+priv fn bus_with_fw(handle: GpibHandle, fw_path: Option<str>) -> Bus {
     let ids: Vec<str> = []
     for _ in 0..31 { ids.push("") }
-    Bus { handle, identities: ids }
+    Bus { handle, fw_path: fw_path.clone(), needs_recovery: false, identities: ids }
+}
+
+priv fn bus(handle: GpibHandle) -> Bus {
+    bus_with_fw(handle, .None)
 }
 
 priv fn address(value: str) -> u8 fails { Fault } {
@@ -75,15 +81,49 @@ priv fn upload(req: http.Request, state: Bus, pad: u8, action: str) -> http.Resp
     json(200, "{\"written\":$n}")
 }
 
-priv fn dispatch(req: http.Request, mut state: Bus, action: str) -> http.Response needs { Usb } fails { GpibError, Fault, std.json.Bad } {
+priv fn recover_bus(mut state: Bus) -> GpibRecovery needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError } {
+    let rec = try {
+        gpib_recover(state.handle, state.fw_path)?
+    } catch {
+        GpibError { msg } => {
+            state.handle = GpibHandle { usb: 0, pid: 0u16 }
+            state.needs_recovery = true
+            fail GpibError { msg }
+        }
+    }
+    state.handle = rec.handle
+    state.needs_recovery = false
+    rec
+}
+
+priv fn uses_bus(action: str) -> bool {
+    action == "scan"
+        || action == "write"
+        || action == "read"
+        || action == "query"
+        || action == "batch"
+        || action == "waveforms"
+        || action == "bitstreams"
+}
+
+priv fn dispatch(req: http.Request, mut state: Bus, action: str) -> http.Response needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } fails { GpibError, Fault, std.json.Bad } {
     if action == "index" {
         let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(schema()).view_of()))
-        let links = r#"{"schema":"/openapi.json","bus":"/bus","devices":"/devices","scan":"/devices/scan","device":"/devices/{address}"}"#
+        let links = r#"{"schema":"/openapi.json","bus":"/bus","recover":"/bus/recover","devices":"/devices","scan":"/devices/scan","device":"/devices/{address}"}"#
         return json(200, "{\"name\":\"gpiblood\",\"schema_hash\":\"b3:$hash\",\"links\":$links}")
     }
     if action == "schema" { return json(200, schema()) }
     if action == "bus" {
         return json(200, "{\"controller\":0,\"usb_pid\":${state.handle.pid},\"address_min\":1,\"address_max\":30}")
+    }
+    if action == "recover" {
+        let rec = recover_bus(mut state)?
+        let reopened = if rec.reopened { "true" } else { "false" }
+        return json(200, "{\"recovered\":true,\"usb_pid\":${rec.handle.pid},\"reopened\":$reopened}")
+    }
+    if action == "devices" { return devices(state) }
+    if uses_bus(action) && state.needs_recovery {
+        let _ = recover_bus(mut state)?
     }
     if action == "scan" {
         for i in 1..31 {
@@ -91,7 +131,6 @@ priv fn dispatch(req: http.Request, mut state: Bus, action: str) -> http.Respons
         }
         return devices(state)
     }
-    if action == "devices" { return devices(state) }
     let pad = address(req.param(0) ?? "")?
     if action == "device" { return json(200, device(state, pad)) }
     if action == "waveforms" || action == "bitstreams" { return upload(req, state, pad, action)? }
@@ -130,7 +169,7 @@ priv fn host_allowed(listen: std.sys.SocketAddr, host: str) -> bool {
     port == 80u16 && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
 }
 
-priv layer Server(state: view std.sync.Mutex<Bus>, listen: std.sys.SocketAddr): http.App needs { Usb } {
+priv layer Server(state: view std.sync.Mutex<Bus>, listen: std.sys.SocketAddr): http.App needs { Usb, FirmwareRaw, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let list = endpoints()
         for i in 0..list.len() {
@@ -152,8 +191,18 @@ priv layer Server(state: view std.sync.Mutex<Bus>, listen: std.sys.SocketAddr): 
             try {
                 dispatch(req, mut s, action)?
             } catch {
-                GpibError { msg } => problem(502, msg),
-                Fault { status, msg } => problem(status, msg),
+                GpibError { msg } => {
+                    if uses_bus(action) {
+                        let _ = try recover_bus(mut s)
+                    }
+                    problem(502, msg)
+                },
+                Fault { status, msg } => {
+                    if status == 502u16 && uses_bus(action) {
+                        let _ = try recover_bus(mut s)
+                    }
+                    problem(status, msg)
+                },
                 std.json.Bad { .. } => problem(400, "invalid JSON request"),
             }
         }
@@ -201,9 +250,13 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
                 return 1u8
             }
         }
-        defer gpib_close(gh)
-        let state = std.sync.Mutex.new(bus(gh))
-        defer { let _ = state.into_inner() }
+        let state = std.sync.Mutex.new(bus_with_fw(gh, fw))
+        defer {
+            let inner = state.into_inner()
+            if inner.handle.usb >= 1 {
+                gpib_close(inner.handle)
+            }
+        }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         provide { Server(state, listen_addr) } {
